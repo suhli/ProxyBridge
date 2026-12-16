@@ -15,7 +15,7 @@ endif()
 add_library(ProxyBridgeCore SHARED
     src/ProxyBridge.c src/pb_util.c src/pb_process.c src/pb_rules.c src/pb_proxy.c
     src/pb_dns.c src/pb_socks5.c src/pb_http.c src/pb_conntrack.c src/pb_relay.c
-    src/pb_sockmap.c src/core.rc)
+    src/pb_udp.c src/pb_sockmap.c src/core.rc)
 target_include_directories(ProxyBridgeCore PRIVATE "${WINDIVERT_ROOT}/include")
 target_compile_definitions(ProxyBridgeCore PRIVATE
     PROXYBRIDGE_EXPORTS _CRT_SECURE_NO_WARNINGS _WINSOCK_DEPRECATED_NO_WARNINGS)

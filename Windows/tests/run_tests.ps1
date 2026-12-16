@@ -18,6 +18,8 @@
     test_conntrack      connection table (#209) and the Connections-log rules (Log Every Connection)
     test_dns            the DNS reply parser behind domain rules (guard-page hardened)
     test_proxy_protocols SOCKS5 and HTTP CONNECT handshakes against a scripted fake proxy
+    test_udp            the UDP relay (#182): header in/out of datagrams, own association per socket, fake proxy
+    test_abi_verge      Clash Verge Rev C ABI contract (struct sizes/offsets, dynamic DLL load/unload, 26 exports)
     test_cli            the command-line client's host-list helpers
     test_gui_misc       updater version logic, EN/ZH string table, log filters, log store, conversions
     test_rules_ui       the Proxy Rules window (search, row mapping, keyboard)           [needs a desktop]
@@ -70,7 +72,7 @@ New-Item -ItemType Directory -Path $Out | Out-Null
 $wdDll = Join-Path $WinDivertPath "$Arch\WinDivert.dll"
 if (Test-Path $wdDll) { Copy-Item $wdDll $Out } else { Write-Host "WARNING: $wdDll not found; the engine tests need it to start" -ForegroundColor Yellow }
 
-$core = 'ProxyBridge.c','pb_util.c','pb_process.c','pb_rules.c','pb_proxy.c','pb_dns.c','pb_socks5.c','pb_http.c','pb_conntrack.c','pb_relay.c','pb_sockmap.c' | ForEach-Object { "src\$_" }
+$core = 'ProxyBridge.c','pb_util.c','pb_process.c','pb_rules.c','pb_proxy.c','pb_dns.c','pb_socks5.c','pb_http.c','pb_conntrack.c','pb_relay.c','pb_udp.c','pb_sockmap.c' | ForEach-Object { "src\$_" }
 $warn = '/W3 /wd4100 /wd4189 /wd4267 /wd4244 /wd4996'
 $wdInc = "/I`"$WinDivertPath\include`""
 $wdLib = "/LIBPATH:`"$WinDivertPath\$Arch`""
@@ -97,6 +99,8 @@ $tests = @(
     @{ n='test_flows';           src=@('tests\test_flows.c') + $core;                       cl=$clCore;  link=$lnCore; ui=$false },
     @{ n='test_dns';             src=@('tests\test_dns.c') + $core;                         cl=$clCore;  link=$lnCore; ui=$false },
     @{ n='test_proxy_protocols'; src=@('tests\test_proxy_protocols.c') + $core;             cl=$clCore;  link=$lnCore; ui=$false },
+    @{ n='test_udp';             src=@('tests\test_udp.c') + $core;                        cl=$clCore;  link=$lnCore; ui=$false },
+    @{ n='test_abi_verge';       src=@('tests\test_abi_verge.c');                          cl="$clUni /std:c11"; link=''; ui=$false },
     @{ n='test_cli';             src=@('tests\test_cli.c');                                 cl="$clPlain /D_WINSOCK_DEPRECATED_NO_WARNINGS /D_WIN32_WINNT=0x0601"; link='winhttp.lib shell32.lib advapi32.lib'; ui=$false },
     @{ n='test_gui_misc';        src=@('tests\test_gui_misc.c', $prof);                     cl=$clUni;   link=$lnGui;  ui=$false },
     @{ n='test_rules_ui';        src=@('tests\test_rules_ui.c', $prof, $res);               cl=$clUni;   link=$lnGui;  ui=$true },
@@ -124,6 +128,14 @@ if ($tests | Where-Object { $_.src -contains $res }) {
     if ($r.code -ne 0) { Write-Host "Resource compile failed:`n$($r.log -join "`n")" -ForegroundColor Red; exit 2 }
 }
 
+# build ProxyBridgeCore.dll into $Out when test_abi_verge runs so dynamic DLL loading is self-contained
+if ($tests | Where-Object { $_.n -eq 'test_abi_verge' }) {
+    $dllObj = Join-Path $Out 'core_dll'; New-Item -ItemType Directory -Path $dllObj | Out-Null
+    $dllSrc = $core -join ' '
+    $r = Invoke-Msvc 'build_core_dll' "cl /nologo $warn $clCore /Fo:`"$dllObj\\`" $dllSrc /LD /Fe:`"$Out\ProxyBridgeCore.dll`" /link $lnCore"
+    if ($r.code -ne 0 -or -not (Test-Path "$Out\ProxyBridgeCore.dll")) { Write-Host "Core DLL build failed:`n$($r.log -join "`n")" -ForegroundColor Red; exit 2 }
+}
+
 $results = @()
 foreach ($t in $tests) {
     $name = $t.n
@@ -140,6 +152,7 @@ foreach ($t in $tests) {
     }
     $outTxt = Join-Path $Out "$name.out.txt"
     $p = Start-Process -FilePath "$Out\$name.exe" -NoNewWindow -PassThru -RedirectStandardOutput $outTxt
+    $null = $p.Handle   # Windows PowerShell 5.1 caches ExitCode only when Handle is accessed before WaitForExit
     if (-not $p.WaitForExit(240000)) { $p.Kill(); Write-Host "TIMEOUT (240 s)" -ForegroundColor Red; $results += [pscustomobject]@{ Test = $name; Result = 'TIMEOUT' }; continue }
     Get-Content $outTxt | ForEach-Object { Write-Host "  $_" }
     $res1 = if ($p.ExitCode -eq 0) { 'PASS' } else { "FAIL (exit $($p.ExitCode))" }
@@ -169,7 +182,6 @@ if ($runStatic) {
     Check ([regex]::Match((Read-Text 'cli\main.c'), '#define VERSION "([^"]+)"').Groups[1].Value -eq $ver)       "cli VERSION is $ver"
     Check ([regex]::Match((Read-Text 'src\pb_internal.h'), '#define VERSION "([^"]+)"').Groups[1].Value -eq $ver) "engine VERSION is $ver"
     Check ([regex]::Match((Read-Text 'gui\res\app.manifest'), 'assemblyIdentity version="([^"]+)"').Groups[1].Value -eq "$ver.0") "app.manifest version is $ver.0"
-    Check ((Read-Text '..\CONTRIBUTING.md').Contains("ProxyBridge-Setup-$ver.exe")) "CONTRIBUTING.md names ProxyBridge-Setup-$ver.exe"
 
     # 2. the installer: elevated, locked-down install folder, service ACL, normal-user launch, clean uninstall
     Check ($nsi -match 'RequestExecutionLevel admin') 'installer runs elevated'

@@ -168,6 +168,22 @@ int main(void)
         CHECK(ProxyBridge_GetApplicationStats(&id, &stats, 1));
         CHECK(stats.sent == 100 && stats.received == 200 && stats.established == 1 &&
               stats.connect_ms == 12 && stats.active == 0);
+
+        /* Application mode fail-closed semantics: PROXY with no proxy config -> BLOCK; unmatched app -> DIRECT */
+        CHECK(usable_action(RULE_ACTION_PROXY, 0, FALSE) == RULE_ACTION_BLOCK);
+        CHECK(usable_action(RULE_ACTION_PROXY, 9999, FALSE) == RULE_ACTION_BLOCK);
+        const PB_APPLICATION_RULE app_only[] = {
+            {0, RULE_ACTION_DIRECT, "mihomo.exe", "*", "*", "*", RULE_PROTOCOL_BOTH},
+            {11, RULE_ACTION_PROXY, "app_a.exe", "*", "*", "*", RULE_PROTOCOL_BOTH},
+        };
+        CHECK(ProxyBridge_ReplaceApplicationRules(app_only, 2));
+        CHECK(m4("mihomo.exe", "8.8.8.8", 443) == RULE_ACTION_DIRECT);
+        CHECK(m4("unmatched.exe", "8.8.8.8", 443) == RULE_ACTION_DIRECT);
+        CHECK(m4("app_a.exe", "8.8.8.8", 443) == RULE_ACTION_PROXY && g_tl_rule_id == 11);
+        /* Non-application mode restores upstream DIRECT fallback when no proxy exists */
+        g_application_mode = FALSE;
+        CHECK(usable_action(RULE_ACTION_PROXY, 0, FALSE) == RULE_ACTION_DIRECT);
+        CHECK(ProxyBridge_ReplaceApplicationRules(NULL, 0));
     }
 
     return pbtest_done("test_rules_match");
