@@ -2,7 +2,7 @@ import Foundation
 
 // a profile as the command line needs it. same layout the app writes when it exports a
 // profile (and keeps per profile in its preferences), read without touching the GUI's state
-struct CLIProxy: Decodable, Equatable {
+struct CLIProxy: Decodable, Equatable, ProxyEntry {
     let id: String
     let name: String
     let type: String
@@ -11,8 +11,9 @@ struct CLIProxy: Decodable, Equatable {
     let username: String?
     let password: String?
     let sendDomain: Bool
+    let chain: [String]?
 
-    enum CodingKeys: String, CodingKey { case id, name, type, host, port, username, password, sendDomain }
+    enum CodingKeys: String, CodingKey { case id, name, type, host, port, username, password, sendDomain, chain }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -25,15 +26,18 @@ struct CLIProxy: Decodable, Equatable {
         password = try c.decodeIfPresent(String.self, forKey: .password)
         // proxies saved before the option existed behave like the app's default
         sendDomain = try c.decodeIfPresent(Bool.self, forKey: .sendDomain) ?? true
+        chain = try c.decodeIfPresent([String].self, forKey: .chain)
     }
 
-    var label: String { "\(type.uppercased()) \(host):\(port)" }
+    var label: String { type.lowercased() == ProxyChain.type ? "CHAIN of \(chain?.count ?? 0)" : "\(type.uppercased()) \(host):\(port)" }
 }
 
 struct CLIProfile {
     var name: String
     var proxies: [CLIProxy]
     var rules: [[String: Any]]      // as saved by the app: processNames, targetHosts, targetPorts, protocol, action, enabled
+    var dnsEnabled: Bool = true     // the profile's Enable DNS setting, on when the profile has none
+    var defaultProxyId: String?     // the proxy rules set to "DEFAULT" use, the first proxy when missing
 }
 
 enum CLIProfileError: Error, Equatable {
@@ -61,7 +65,9 @@ enum CLIProfileLoader {
         }
         let proxies = try decodeProxies(obj["proxyConfigs"] ?? [])
         let rules = obj["proxyRules"] as? [[String: Any]] ?? []
-        return CLIProfile(name: (obj["name"] as? String) ?? "profile", proxies: proxies, rules: rules)
+        return CLIProfile(name: (obj["name"] as? String) ?? "profile", proxies: proxies, rules: rules,
+                          dnsEnabled: obj["dnsEnabled"] as? Bool ?? true,
+                          defaultProxyId: obj["defaultProxyId"] as? String)
     }
 
     // a profile saved in the app. the active profile lives in the working keys
@@ -75,9 +81,12 @@ enum CLIProfileLoader {
         let active = read("activeProfile") as? String
         let configsKey = name == active ? "proxyConfigs" : "profile.\(name).proxyConfigs"
         let rulesKey = name == active ? "proxyRules" : "profile.\(name).proxyRules"
+        let dnsKey = name == active ? "dnsEnabled" : "profile.\(name).dnsEnabled"
+        let defaultKey = name == active ? "defaultProxyId" : "profile.\(name).defaultProxyId"
         let proxies = try decodeProxies(read(configsKey) ?? [])
         let rules = read(rulesKey) as? [[String: Any]] ?? []
-        return CLIProfile(name: name, proxies: proxies, rules: rules)
+        return CLIProfile(name: name, proxies: proxies, rules: rules, dnsEnabled: read(dnsKey) as? Bool ?? true,
+                          defaultProxyId: read(defaultKey) as? String)
     }
 
     static func savedNames(read: Reader) -> (names: [String], active: String?) {
@@ -94,6 +103,14 @@ enum CLIProfileLoader {
         catch { throw CLIProfileError.invalid("The proxy list in the profile could not be read: \(error.localizedDescription)") }
     }
 
+    // true when a target hosts entry is a name and not an IP address, a range or a wildcard of numbers
+    static func hasHostName(_ hosts: String) -> Bool {
+        hosts.split(separator: ";").contains { part in
+            let t = part.trimmingCharacters(in: .whitespaces)
+            return !t.isEmpty && t.range(of: "^[0-9a-fA-F:.*-]+$", options: .regularExpression) == nil
+        }
+    }
+
     static let maxProxies = 100
     static let maxRules = 5000
 
@@ -106,14 +123,17 @@ enum CLIProfileLoader {
         var ids = Set<String>()
         for p in profile.proxies {
             if !ids.insert(p.id).inserted { out.append("two proxies have the same id '\(p.id)'") }
+            if DefaultProxy.reservedActions.contains(p.id) { out.append("a proxy has the id '\(p.id)', which is a rule action and cannot be a proxy id") }
+            let type = p.type.lowercased()
+            if type == ProxyChain.type { continue }   // a chain has no address of its own, ProxyChain.problems checks it
             if p.host.trimmingCharacters(in: .whitespaces).isEmpty { out.append("a \(p.type) proxy has no host") }
             if !(1...65535).contains(p.port) { out.append("proxy \(p.host) has the port \(p.port), it must be 1-65535") }
-            let type = p.type.lowercased()
-            if type != "socks5" && type != "http" { out.append("proxy \(p.label) has the type '\(p.type)', it must be socks5 or http") }
+            if type != "socks5" && type != "http" { out.append("proxy \(p.label) has the type '\(p.type)', it must be socks5, http or chain") }
             if type == "socks5", (p.username?.utf8.count ?? 0) > 255 || (p.password?.utf8.count ?? 0) > 255 {
                 out.append("proxy \(p.label) has a username or password longer than 255 bytes, SOCKS5 can't carry that")
             }
         }
+        out += ProxyChain.problems(in: profile.proxies)
         for (i, rule) in profile.rules.enumerated() {
             let proto = rule["protocol"] as? String ?? "BOTH"
             if !["TCP", "UDP", "BOTH"].contains(proto) { out.append("rule \(i + 1) has the protocol '\(proto)', it must be TCP, UDP or BOTH") }
@@ -127,11 +147,23 @@ enum CLIProfileLoader {
         let ids = Set(profile.proxies.map { $0.id })
         for (i, rule) in profile.rules.enumerated() {
             let action = rule["action"] as? String ?? "DIRECT"
-            if action != "DIRECT" && action != "BLOCK" && !ids.contains(action) {
+            if action != "DIRECT" && action != "BLOCK" && action != DefaultProxy.action && !ids.contains(action) {
                 out.append("rule \(i + 1) sends traffic to a proxy that is not in this profile, it will go direct")
             }
         }
         if profile.rules.isEmpty { out.append("the profile has no rules, nothing will be redirected") }
+        if DefaultProxy.usesDefault(profile.rules) {
+            if profile.proxies.isEmpty {
+                out.append("rules use the default proxy, but the profile has no proxy, so they will go direct")
+            } else if let id = profile.defaultProxyId, !ids.contains(id) {
+                out.append("defaultProxyId '\(id)' is not a proxy in this profile, the first proxy is used as the default")
+            }
+        }
+        if !profile.dnsEnabled {
+            for (i, rule) in profile.rules.enumerated() where hasHostName(rule["targetHosts"] as? String ?? "") {
+                out.append("rule \(i + 1) uses a host name, but DNS is off in this profile, so it will not match")
+            }
+        }
         return out
     }
 }

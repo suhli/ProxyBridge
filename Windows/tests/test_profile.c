@@ -84,9 +84,27 @@ int main(void)
         wcscpy_s(r->name, 128, i ? L"b" : L"a"); wcscpy_s(r->proc, PB_APPS_MAX, L"*"); wcscpy_s(r->hosts, PB_HOSTS_MAX, L"*");
         wcscpy_s(r->ports, 128, L"*"); wcscpy_s(r->proto, 8, L"TCP"); wcscpy_s(r->action, 16, L"PROXY"); r->enabled = 1; r->localhost = i;   /* a: off, b: on */
     }
+    g.defaultCfgId = 7;
     CHECK(PB_ProfileSave(L"flags", &g));
     PB_ProfileLoad(L"flags", &h);
     CHECK(h.ruleCount == 2 && h.rule[0].localhost == 0 && h.rule[1].localhost == 1 && h.logEveryConnection == 1);
+    CHECK(h.defaultCfgId == 7);   /* the default proxy server survives save + load */
+    {   /* a proxy chain: its type and the order of its proxies survive save + load */
+        memset(&g, 0, sizeof g);
+        wcscpy_s(g.cfg[0].name, 128, L"Chain"); wcscpy_s(g.cfg[0].type, 16, L"CHAIN");
+        g.cfg[0].storedId = 9; g.cfg[0].chainN = 3; g.cfg[0].chain[0] = 4; g.cfg[0].chain[1] = 2; g.cfg[0].chain[2] = 7; g.cfgCount = 1;
+        CHECK(PB_ProfileSave(L"chain", &g));
+        PB_ProfileLoad(L"chain", &h);
+        CHECK(h.cfgCount == 1 && PB_IS_CHAIN(&h.cfg[0]) && h.cfg[0].chainN == 3 && h.cfg[0].chain[0] == 4 && h.cfg[0].chain[1] == 2 && h.cfg[0].chain[2] == 7);
+    }
+    {   /* which server "Default" means: the chosen one, else the first, else none */
+        PBProfile* d = &h; memset(d, 0, sizeof *d);
+        CHECK(PB_EffectiveDefaultCfg(d) == 0);
+        d->cfgCount = 2; d->cfg[0].storedId = 3; d->cfg[1].storedId = 5;
+        CHECK(PB_EffectiveDefaultCfg(d) == 3);       /* nothing chosen */
+        d->defaultCfgId = 5; CHECK(PB_EffectiveDefaultCfg(d) == 5);
+        d->defaultCfgId = 9; CHECK(PB_EffectiveDefaultCfg(d) == 3);   /* chosen server was deleted */
+    }
 
     /* 4. a long list (about 8000 characters) survives save + load without truncation */
     memset(&g, 0, sizeof g); g.ruleCount = 1;
@@ -120,6 +138,25 @@ int main(void)
     write_file(p4, "{\"ProxyRules\": [ {\"Name\": \"x\", ");
     PB_ProfileLoad(L"broken", &h);
     CHECK(h.ruleCount >= 0 && h.ruleCount <= PB_MAX_RULE);
+
+    /* 7. windows-ui-ehance custom UI/OSD/capsule fields round-trip alongside v4.4.0 chain + defaultCfgId */
+    PB_ProfileDefaults(&g, L"modern");
+    g.defaultCfgId = 5;
+    g.themeMode = 1; g.capsuleEnabled = 0; g.capsuleTopmost = 0; g.capsuleHasPos = 1; g.capsuleX = 123; g.capsuleY = 456;
+    g.osdEnabled = 1; g.osdCompactMode = 1; g.rtssEnabled = 0; g.osdAnchor = 3; g.osdOffsetX = -12; g.osdOffsetY = 18;
+    g.osdOpacity = 75; g.osdSizePx = 28; g.osdFontWeight = 600; g.osdBgTransparent = 1;
+    g.osdUseCustomBg = 1; g.osdBgColor = 0x00112233u; g.osdUseCustomText = 1; g.osdTextColor = 0x00AABBCCu;
+    g.cfgCount = 3;
+    g.cfg[0].storedId = 3; wcscpy_s(g.cfg[0].name, 128, L"H1"); wcscpy_s(g.cfg[0].type, 16, L"SOCKS5"); wcscpy_s(g.cfg[0].host, 128, L"127.0.0.1"); wcscpy_s(g.cfg[0].port, 16, L"1080");
+    g.cfg[1].storedId = 5; wcscpy_s(g.cfg[1].name, 128, L"H2"); wcscpy_s(g.cfg[1].type, 16, L"HTTP");   wcscpy_s(g.cfg[1].host, 128, L"127.0.0.1"); wcscpy_s(g.cfg[1].port, 16, L"8080");
+    g.cfg[2].storedId = 8; wcscpy_s(g.cfg[2].name, 128, L"C1"); wcscpy_s(g.cfg[2].type, 16, L"CHAIN");  g.cfg[2].chainN = 2; g.cfg[2].chain[0] = 3; g.cfg[2].chain[1] = 5;
+    CHECK(PB_ProfileSave(L"modern", &g));
+    PB_ProfileLoad(L"modern", &h);
+    CHECK(h.defaultCfgId == 5 && h.cfgCount == 3 && PB_IS_CHAIN(&h.cfg[2]) && h.cfg[2].chainN == 2 && h.cfg[2].chain[0] == 3 && h.cfg[2].chain[1] == 5);
+    CHECK(h.themeMode == 1 && h.capsuleEnabled == 0 && h.capsuleTopmost == 0 && h.capsuleHasPos == 1 && h.capsuleX == 123 && h.capsuleY == 456);
+    CHECK(h.osdEnabled == 1 && h.osdCompactMode == 1 && h.rtssEnabled == 0 && h.osdAnchor == 3 && h.osdOffsetX == -12 && h.osdOffsetY == 18);
+    CHECK(h.osdOpacity == 75 && h.osdSizePx == 28 && h.osdFontWeight == 600 && h.osdBgTransparent == 1);
+    CHECK(h.osdUseCustomBg == 1 && h.osdBgColor == 0x00112233u && h.osdUseCustomText == 1 && h.osdTextColor == 0x00AABBCCu);
 
     rm_tree(root);
     return pbtest_done("test_profile");

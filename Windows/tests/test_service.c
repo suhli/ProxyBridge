@@ -51,7 +51,15 @@ static UINT32 SGetFlows(PBFlow* out, UINT32 max)
     return n;
 }
 
-/* ---- request helpers ---- */
+static BOOL SGetPidStats(PidStatsSnapshot* out)
+{
+    if (!out) return FALSE;
+    ZeroMemory(out, sizeof(*out));
+    out->count = 2;
+    out->entries[0].pid = 1234; out->entries[0].tx_bytes = 0x100000005ull; out->entries[0].rx_bytes = 0x200000009ull; out->entries[0].rtt_ms = 27; out->entries[0].active_conns = 4;
+    out->entries[1].pid = 5678; out->entries[1].tx_bytes = 42;             out->entries[1].rx_bytes = 84;             out->entries[1].rtt_ms = 9;  out->entries[1].active_conns = 1;
+    return TRUE;
+}
 static BYTE  rq[PB_MSG_MAX], rs[PB_MSG_MAX];
 static PbW   W;
 static void  begin(UINT32 op) { PbW_Init(&W, rq, sizeof rq); PbW_U32(&W, op); }
@@ -64,7 +72,7 @@ int main(void)
     g_api.AddRule = SAddRule; g_api.EditRule = SEditRule; g_api.EnableRule = SEnable; g_api.DisableRule = SDisable; g_api.DeleteRule = SDelete;
     g_api.MoveRuleToPosition = SMove; g_api.GetRulePosition = SGetPos;
     g_api.SetTrafficLoggingEnabled = STraffic; g_api.SetEnabled = SEnabled; g_api.SetLogEveryConnection = SLogAll; g_api.ClearConnectionLogs = SClear;
-    g_api.Start = SStart; g_api.Stop = SStop; g_api.TestProxyConfigEx = NULL; g_api.GetFlows = SGetFlows;
+    g_api.Start = SStart; g_api.Stop = SStop; g_api.TestProxyConfigEx = NULL; g_api.GetFlows = SGetFlows; g_api.GetPidStats = SGetPidStats;
     UINT32 ret;
 
     /* ================= request handler ================= */
@@ -73,7 +81,9 @@ int main(void)
     CHECK(run(&ret) && ret == 41 && P.type == 1 && !strcmp(P.ip, "127.0.0.1") && P.port == 1080 && !strcmp(P.user, "alice") && !strcmp(P.pass, "pw") && P.sd);
     begin(PBOP_ADD_PROXY); PbW_U32(&W, 0); PbW_Str(&W, "10.0.0.1"); PbW_U32(&W, 8080); PbW_Str(&W, NULL); PbW_Str(&W, NULL); PbW_U32(&W, 0);
     CHECK(run(&ret) && P.type == 0 && P.userNull && P.passNull && !P.sd);                       /* NULL strings reach the engine as NULL */
-    begin(PBOP_ADD_PROXY); PbW_U32(&W, 2); PbW_Str(&W, "x"); PbW_U32(&W, 1); PbW_Str(&W, NULL); PbW_Str(&W, NULL); PbW_U32(&W, 0); { int c = P.calls; CHECK(!run(&ret) && P.calls == c); }   /* unknown type */
+    begin(PBOP_ADD_PROXY); PbW_U32(&W, 2); PbW_Str(&W, "11,12"); PbW_U32(&W, 1); PbW_Str(&W, NULL); PbW_Str(&W, NULL); PbW_U32(&W, 0);
+    CHECK(run(&ret) && P.type == 2 && !strcmp(P.ip, "11,12"));                                  /* a proxy chain: the hop ids reach the engine as the address */
+    begin(PBOP_ADD_PROXY); PbW_U32(&W, 3); PbW_Str(&W, "x"); PbW_U32(&W, 1); PbW_Str(&W, NULL); PbW_Str(&W, NULL); PbW_U32(&W, 0); { int c = P.calls; CHECK(!run(&ret) && P.calls == c); }   /* unknown type (0 HTTP, 1 SOCKS5, 2 chain are known) */
     begin(PBOP_ADD_PROXY); PbW_U32(&W, 1); PbW_Str(&W, "x"); PbW_U32(&W, 70000); PbW_Str(&W, NULL); PbW_Str(&W, NULL); PbW_U32(&W, 0); { int c = P.calls; CHECK(!run(&ret) && P.calls == c); }   /* port > 65535 */
     begin(PBOP_ADD_PROXY); PbW_U32(&W, 1); { int c = P.calls; CHECK(!run(&ret) && P.calls == c); }                                       /* truncated */
     begin(PBOP_EDIT_PROXY); PbW_U32(&W, 9); PbW_U32(&W, 1); PbW_Str(&W, "h"); PbW_U32(&W, 5); PbW_Str(&W, NULL); PbW_Str(&W, NULL); PbW_U32(&W, 1);
@@ -135,6 +145,17 @@ int main(void)
     begin(PBOP_GET_FLOWS); CHECK(!run(&ret));                                                 /* missing argument */
     g_flowsHave = 0;
 
+    /* per-PID stats IPC roundtrip (CMD_GET_PID_STATS) */
+    begin(CMD_GET_PID_STATS);
+    { PbW resp; PbW_Init(&resp, rs, sizeof rs); CHECK(Dispatch(rq, W.len, &resp) && resp.ok);
+      PbR r; PbR_Init(&r, rs, resp.len);
+      CHECK(PbR_U32(&r) == 2);
+      UINT32 p0 = PbR_U32(&r), tx0l = PbR_U32(&r), tx0h = PbR_U32(&r), rx0l = PbR_U32(&r), rx0h = PbR_U32(&r), rtt0 = PbR_U32(&r), ac0 = PbR_U32(&r);
+      UINT32 p1 = PbR_U32(&r), tx1l = PbR_U32(&r), tx1h = PbR_U32(&r), rx1l = PbR_U32(&r), rx1h = PbR_U32(&r), rtt1 = PbR_U32(&r), ac1 = PbR_U32(&r);
+      CHECK(r.ok && r.pos == r.len);
+      CHECK(p0 == 1234 && tx0l == 5 && tx0h == 1 && rx0l == 9 && rx0h == 2 && rtt0 == 27 && ac0 == 4);
+      CHECK(p1 == 5678 && tx1l == 42 && tx1h == 0 && rx1l == 84 && rx1h == 0 && rtt1 == 9 && ac1 == 1); }
+
     /* unknown operations and garbage are rejected without touching the engine */
     begin(0);        CHECK(!run(&ret));
     begin(9999);     CHECK(!run(&ret));
@@ -144,7 +165,7 @@ int main(void)
       {
           int n = rand() % 120; BYTE tmp[160];
           for (int i = 0; i < n; i++) tmp[i] = (BYTE)(rand() % 4 ? rand() % 40 : rand());
-          if (n >= 4 && it % 2) { UINT32 op = 1 + rand() % (PBOP_GET_FLOWS + 1); memcpy(tmp, &op, 4); }
+          if (n >= 4 && it % 2) { UINT32 op = 1 + rand() % (CMD_GET_PID_STATS + 1); memcpy(tmp, &op, 4); }
           void* base; BYTE* g = pb_guarded(tmp, (size_t)n, &base);
           PbW resp; PbW_Init(&resp, rs, sizeof rs); Dispatch(g, (DWORD)n, &resp);
           pb_guard_release(base);

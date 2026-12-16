@@ -15,6 +15,9 @@ struct ProxyRule: Codable {
     let ruleProtocol: RuleProtocol
     let action: String  // "DIRECT", "BLOCK", or a proxy config UUID
     var enabled: Bool
+    // a connection to 127.0.0.0/8 or ::1 only matches rules that opt in. default off, so a `*` rule
+    // never starts catching a local proxy tool or a local service by surprise
+    var includeLocalhost: Bool = false
 
     enum CodingKeys: String, CodingKey {
         case ruleId
@@ -24,6 +27,7 @@ struct ProxyRule: Codable {
         case ruleProtocol
         case action = "ruleAction"
         case enabled
+        case includeLocalhost
     }
 
     init(from decoder: Decoder) throws {
@@ -35,9 +39,10 @@ struct ProxyRule: Codable {
         self.ruleProtocol = try container.decode(RuleProtocol.self, forKey: .ruleProtocol)
         self.action = try container.decode(String.self, forKey: .action)
         self.enabled = try container.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
+        self.includeLocalhost = try container.decodeIfPresent(Bool.self, forKey: .includeLocalhost) ?? false
     }
 
-    init(ruleId: UInt32, processNames: String, targetHosts: String, targetPorts: String, ruleProtocol: RuleProtocol, action: String, enabled: Bool) {
+    init(ruleId: UInt32, processNames: String, targetHosts: String, targetPorts: String, ruleProtocol: RuleProtocol, action: String, enabled: Bool, includeLocalhost: Bool = false) {
         self.ruleId = ruleId
         self.processNames = processNames
         self.targetHosts = targetHosts
@@ -45,8 +50,20 @@ struct ProxyRule: Codable {
         self.ruleProtocol = ruleProtocol
         self.action = action
         self.enabled = enabled
+        self.includeLocalhost = includeLocalhost
     }
-    
+
+    // 127.0.0.0/8, ::1 and the v4-mapped form of 127.x
+    static func isLoopback(_ ip: String) -> Bool {
+        guard let bytes = ipToBytes(ip) else { return false }
+        if bytes.count == 4 { return bytes[0] == 127 }
+        if bytes.count == 16 {
+            if bytes[0..<15].allSatisfy({ $0 == 0 }) && bytes[15] == 1 { return true }
+            if bytes[0..<10].allSatisfy({ $0 == 0 }) && bytes[10] == 0xff && bytes[11] == 0xff && bytes[12] == 127 { return true }
+        }
+        return false
+    }
+
     func matchesProcess(bundleId: String, processName: String?) -> Bool {
         if Self.matchProcessList(processNames, processPath: bundleId) {
             return true
@@ -281,9 +298,17 @@ extension ProxyRule {
     struct FlowProcess {
         let candidates: [(path: [Character], file: [Character])]
 
-        init(bundleId: String, processName: String?) {
+        // the names a rule can match: the bundle identifier, and the program itself. when the full path of
+        // the program is known a rule written with a path (/opt/tool/bin/worker, /Applications/Foo.app/*)
+        // is compared with it, and a rule written with a file name with its last part. without the path
+        // only the file name is known and a rule with a path cannot match (issue #288).
+        init(bundleId: String, processName: String?, executablePath: String? = nil) {
             var list = [bundleId]
-            if let processName = processName { list.append(processName) }
+            if let executablePath = executablePath {
+                list.append(executablePath)
+            } else if let processName = processName {
+                list.append(processName)
+            }
             candidates = list.map {
                 (Array($0.lowercased()), Array((($0 as NSString).lastPathComponent).lowercased()))
             }
@@ -366,8 +391,10 @@ extension ProxyRule {
 
         func matchesHost(ip: String, domains: [(name: String, chars: [Character])]) -> Bool {
             if hostAll { return true }
+            let loopback = ProxyRule.isLoopback(ip)
             for p in hostPatterns {
                 if ProxyRule.matchIPPattern(p.raw, ipString: ip) { return true }
+                if loopback && p.glob == Array("localhost") { return true }
                 for d in domains {
                     if ProxyRule.globMatch(p.glob, d.chars) { return true }
                     if let apex = p.apex, d.name == apex { return true }
@@ -415,11 +442,15 @@ class AppProxyProvider: NETransparentProxyProvider {
     // cache by pid + pid version so we don't call proc_pidpath on every
     // connection. the version changes when a pid is reused, so a new process
     // never inherits the previous owner's name
-    private var pidCache: [UInt64: String] = [:]
+    private struct ProcessIdentity {
+        let name: String   // file name of the executable, what the logs show
+        let path: String   // full path of the executable, what a rule with a path is compared with
+    }
+    private var pidCache: [UInt64: ProcessIdentity] = [:]
     private let pidCacheLock = NSLock()
     private static let pidCacheMaxSize = 256
     
-    private func getProcessName(from metaData: NEFlowMetaData) -> String? {
+    private func getProcessIdentity(from metaData: NEFlowMetaData) -> ProcessIdentity? {
         guard let auditTokenData = metaData.sourceAppAuditToken else {
             return nil
         }
@@ -449,17 +480,17 @@ class AppProxyProvider: NETransparentProxyProvider {
         }
         
         let fullPath = String(cString: pathBuffer)
-        let processName = (fullPath as NSString).lastPathComponent
+        let identity = ProcessIdentity(name: (fullPath as NSString).lastPathComponent, path: fullPath)
         
         // store in cache, evict everything if full - processes rarely hit this
         pidCacheLock.lock()
         if pidCache.count >= AppProxyProvider.pidCacheMaxSize {
             pidCache.removeAll(keepingCapacity: true)
         }
-        pidCache[key] = processName
+        pidCache[key] = identity
         pidCacheLock.unlock()
         
-        return processName
+        return identity
     }
     
     // guarded by its own lock, the old OSAtomic compare-and-swap setter could
@@ -476,13 +507,48 @@ class AppProxyProvider: NETransparentProxyProvider {
     private let rulesLock = NSLock()
     private var nextRuleId: UInt32 = 1
     
-    private struct StoredProxyConfig {
+    struct StoredProxyConfig {
         let type: String
         let host: String
         let port: Int
         let username: String?
         let password: String?
         let sendDomain: Bool   // hand the proxy the host name instead of the ip when it is known
+        // a chain: the proxies the traffic goes through, in order. empty for an ordinary proxy
+        let hops: [StoredProxyConfig]
+
+        static let chainType = "chain"
+        static let maxChainHops = 6   // the same limit as the app (ProxyChain.maxHops)
+
+        init(type: String, host: String, port: Int, username: String?, password: String?, sendDomain: Bool, hops: [StoredProxyConfig] = []) {
+            self.type = type; self.host = host; self.port = port
+            self.username = username; self.password = password; self.sendDomain = sendDomain
+            self.hops = hops
+        }
+
+        // reads one entry of the setProxyConfigs message. a chain needs 2 to 6 hops that are all ordinary
+        // proxies, and anything else is refused here, whatever the app sent
+        init?(_ dict: [String: Any], isHop: Bool = false) {
+            guard let type = dict["proxyType"] as? String,
+                  let host = dict["proxyHost"] as? String,
+                  let port = dict["proxyPort"] as? Int else { return nil }
+            var hops: [StoredProxyConfig] = []
+            if type.lowercased() == Self.chainType {
+                guard !isHop, let raw = dict["chainHops"] as? [[String: Any]],
+                      (2...Self.maxChainHops).contains(raw.count) else { return nil }
+                hops = raw.compactMap { StoredProxyConfig($0, isHop: true) }
+                guard hops.count == raw.count else { return nil }
+            }
+            self.init(type: type, host: host, port: port,
+                      username: dict["proxyUsername"] as? String,
+                      password: dict["proxyPassword"] as? String,
+                      // an app that doesn't send the key keeps the old behavior (ip)
+                      sendDomain: dict["sendDomainToProxy"] as? Bool ?? false,
+                      hops: hops)
+        }
+
+        // the proxies a connection is made through, one for an ordinary proxy
+        var route: [StoredProxyConfig] { hops.isEmpty ? [self] : hops }
     }
     private var storedProxyConfigs: [String: StoredProxyConfig] = [:]
     private let proxyLock = NSLock()
@@ -498,6 +564,13 @@ class AppProxyProvider: NETransparentProxyProvider {
     
     private func log(_ message: String, level: String = "INFO") {
         appendLog(.activity(timestamp: dateFormatter.string(from: Date()), level: level, message: message))
+    }
+
+    // the extension's own life cycle: to the unified log, which survives the extension, and to the
+    // activity log, which the app shows while it is connected
+    private func diag(_ message: String, level: String = "INFO") {
+        ProviderDiagnostics.note(message, error: level == "ERROR")
+        log(message, level: level)
     }
 
     private func appendLog(_ entry: LogEntry) {
@@ -525,16 +598,44 @@ class AppProxyProvider: NETransparentProxyProvider {
             direction: .outbound
         )
         
-        settings.includedNetworkRules = [allTrafficRule]
+        // a rule with no address matches everything except loopback, so the loopback networks are named
+        // explicitly. TCP only: a udp flow has no destination when it arrives, so it could not be told
+        // apart from other udp. A loopback connection only matches a rule that has "include localhost"
+        // ticked, anything else goes direct and shows up in the connection log.
+        let loopbackV4 = NENetworkRule(
+            remoteNetwork: NWHostEndpoint(hostname: "127.0.0.0", port: "0"),
+            remotePrefix: 8,
+            localNetwork: nil,
+            localPrefix: 0,
+            protocol: .TCP,
+            direction: .outbound
+        )
+        let loopbackV6 = NENetworkRule(
+            remoteNetwork: NWHostEndpoint(hostname: "::1", port: "0"),
+            remotePrefix: 128,
+            localNetwork: nil,
+            localPrefix: 0,
+            protocol: .TCP,
+            direction: .outbound
+        )
+
+        settings.includedNetworkRules = [allTrafficRule, loopbackV4, loopbackV6]
 
         startUDPSweepTimer()
-        
-        self.setTunnelNetworkSettings(settings) { error in
+        diag("Tunnel starting")
+
+        self.setTunnelNetworkSettings(settings) { [weak self] error in
+            if let error = error {
+                self?.diag("Could not apply the tunnel network settings: \(error.localizedDescription)", level: "ERROR")
+            } else {
+                self?.diag("Tunnel started")
+            }
             completionHandler(error)
         }
     }
     
     override func stopProxy(with reason: NEProviderStopReason, completionHandler: @escaping () -> Void) {
+        diag("Tunnel stopping: \(ProviderDiagnostics.text(for: reason))")
         udpSweepTimer?.cancel()
         udpSweepTimer = nil
         sweepHandshakes(all: true)
@@ -651,8 +752,10 @@ class AppProxyProvider: NETransparentProxyProvider {
         handshakeLock.unlock()
         for (_, entry) in expired {
             entry.connection.cancel()
-            entry.flow.closeReadWithError(nil)
-            entry.flow.closeWriteWithError(nil)
+            // a tcp flow must fail its connect (see FlowFailure), udp flows keep the clean close
+            let reason: Error? = entry.flow is NEAppProxyTCPFlow ? FlowFailure.timedOut : nil
+            entry.flow.closeReadWithError(reason)
+            entry.flow.closeWriteWithError(reason)
         }
     }
 
@@ -705,16 +808,8 @@ class AppProxyProvider: NETransparentProxyProvider {
                 warnedKeys.removeAll()
                 for configDict in configs {
                     guard let id = configDict["id"] as? String,
-                          let type = configDict["proxyType"] as? String,
-                          let host = configDict["proxyHost"] as? String,
-                          let port = configDict["proxyPort"] as? Int else { continue }
-                    storedProxyConfigs[id] = StoredProxyConfig(
-                        type: type, host: host, port: port,
-                        username: configDict["proxyUsername"] as? String,
-                        password: configDict["proxyPassword"] as? String,
-                        // an app that doesn't send the key keeps the old behavior (ip)
-                        sendDomain: configDict["sendDomainToProxy"] as? Bool ?? false
-                    )
+                          let config = StoredProxyConfig(configDict) else { continue }
+                    storedProxyConfigs[id] = config
                 }
                 proxyLock.unlock()
                 log("Proxy configs updated: \(storedProxyConfigs.count) config(s)")
@@ -738,7 +833,8 @@ class AppProxyProvider: NETransparentProxyProvider {
                     "targetPorts": rule.targetPorts,
                     "protocol": rule.ruleProtocol.rawValue,
                     "action": rule.action,
-                    "enabled": rule.enabled
+                    "enabled": rule.enabled,
+                    "includeLocalhost": rule.includeLocalhost
                 ]
                 completionHandler?(try? JSONSerialization.data(withJSONObject: response))
             } else {
@@ -831,7 +927,8 @@ class AppProxyProvider: NETransparentProxyProvider {
             portStr = "unknown"
         }
         
-        let processName = getProcessName(from: metaData)
+        let identity = getProcessIdentity(from: metaData)
+        let processName = identity?.name
         let displayName = processName ?? processPath
         
         // domains that resolved to this ip (from the dns proxy), used for domain
@@ -842,7 +939,7 @@ class AppProxyProvider: NETransparentProxyProvider {
         // rules are always evaluated. a proxy config is only needed by a rule that
         // routes to one, BLOCK and DIRECT rules work without any (they used to be
         // skipped whenever no proxy was configured, so a lone BLOCK rule did nothing)
-        let matchedRule = findMatchingRule(bundleId: processPath, processName: processName, destination: destination, port: portNum, connectionProtocol: .tcp, checkIpPort: true, domains: domains)
+        let matchedRule = findMatchingRule(bundleId: processPath, processName: processName, executablePath: identity?.path, destination: destination, port: portNum, connectionProtocol: .tcp, checkIpPort: true, domains: domains)
 
         if let rule = matchedRule {
             switch rule.action {
@@ -877,13 +974,14 @@ class AppProxyProvider: NETransparentProxyProvider {
 
     // human readable label for the connection log, e.g. SOCKS5 127.0.0.1:1080
     private func proxyLabel(_ config: StoredProxyConfig) -> String {
-        return "\(config.type.uppercased()) \(config.host):\(config.port)"
+        config.route.map { "\($0.type.uppercased()) \($0.host):\($0.port)" }.joined(separator: " > ")
     }
     
     private func handleUDPFlow(_ flow: NEAppProxyUDPFlow) -> Bool {
         let metaData = flow.metaData
         let processPath = metaData.sourceAppSigningIdentifier
-        let processName = getProcessName(from: metaData)
+        let identity = getProcessIdentity(from: metaData)
+        let processName = identity?.name
         let displayName = processName ?? processPath
         
         if processPath == "com.interceptsuite.ProxyBridge" || processPath == "com.interceptsuite.ProxyBridge.extension" {
@@ -896,7 +994,7 @@ class AppProxyProvider: NETransparentProxyProvider {
         let hasAnySocks5 = storedProxyConfigs.values.contains { $0.type.lowercased() == "socks5" }
         proxyLock.unlock()
 
-        let matchedRule = findMatchingRule(bundleId: processPath, processName: processName, destination: "", port: 0, connectionProtocol: .udp, checkIpPort: false)
+        let matchedRule = findMatchingRule(bundleId: processPath, processName: processName, executablePath: identity?.path, destination: "", port: 0, connectionProtocol: .udp, checkIpPort: false)
 
         if let rule = matchedRule {
             let action = rule.action
@@ -919,7 +1017,7 @@ class AppProxyProvider: NETransparentProxyProvider {
                     return false
                 }
                 guard socks5Config.type.lowercased() == "socks5" else {
-                    warnOnce("udp-http:\(action)", "UDP can't go through an HTTP proxy, UDP traffic for that rule is going direct")
+                    warnOnce("udp-http:\(action)", "UDP can't go through an HTTP proxy or a chain, UDP traffic for that rule is going direct")
                     return false
                 }
                 flow.open(withLocalEndpoint: nil) { [weak self] error in
@@ -1429,29 +1527,53 @@ class AppProxyProvider: NETransparentProxyProvider {
         // "let proxy resolve DNS", per proxy like the windows app: when the app
         // resolved this address through our DNS proxy, ask the proxy for the name
         // (socks5 domain address / CONNECT host:port) and fall back to the ip
+        let route = config.route
         var destination = originalDestination
-        if config.sendDomain,
+        // the last proxy is the one that connects to the destination, so its setting decides
+        if route[route.count - 1].sendDomain,
            IPv4Address(originalDestination) != nil || IPv6Address(originalDestination) != nil,
            let name = DNSMapStore.shared.latestDomain(forIP: originalDestination, maxAge: AppProxyProvider.dnsNameMaxAge) {
             destination = name
         }
-        let proxyEndpoint = NWHostEndpoint(hostname: config.host, port: String(config.port))
+        let proxyEndpoint = NWHostEndpoint(hostname: route[0].host, port: String(route[0].port))
         let proxyConnection = createTCPConnection(to: proxyEndpoint, enableTLS: false, tlsParameters: nil, delegate: nil)
         armHandshakeTimeout(flow: flow, connection: proxyConnection)
+        openHop(0, of: route, clientFlow: flow, proxyConnection: proxyConnection, destination: destination, port: port)
+    }
 
-        switch config.type.lowercased() {
+    // Asks hop `index` to open a tunnel to the next hop, or, for the last hop, to the destination. Every hop
+    // runs over the tunnel the one before it opened, so one connection carries the whole chain and the
+    // destination is only ever named to the last proxy. One proxy is a chain of one hop.
+    private func openHop(_ index: Int, of route: [StoredProxyConfig], clientFlow: NEAppProxyTCPFlow, proxyConnection: NWTCPConnection, destination: String, port: UInt16) {
+        let hop = route[index]
+        let isLast = index == route.count - 1
+        let target = isLast ? destination : route[index + 1].host
+        let targetPort = isLast ? port : UInt16(clamping: route[index + 1].port)
+        let onTunnel: (Data?) -> Void = { [weak self] leftover in
+            guard let self = self else { return }
+            if isLast {
+                self.relayData(clientFlow: clientFlow, proxyConnection: proxyConnection, initialData: leftover)
+            } else if leftover?.isEmpty ?? true {
+                self.openHop(index + 1, of: route, clientFlow: clientFlow, proxyConnection: proxyConnection, destination: destination, port: port)
+            } else {
+                // a proxy that talks before it is asked is not one to put the next hop's login through
+                self.log("a proxy in the chain sent data before the next hop was asked", level: "ERROR")
+                self.closeRelay(clientFlow, proxyConnection, error: FlowFailure.refused)
+            }
+        }
+
+        switch hop.type.lowercased() {
         case "socks5":
-            handleSOCKS5Proxy(clientFlow: flow, proxyConnection: proxyConnection, destination: destination, port: port, username: config.username, password: config.password)
+            handleSOCKS5Proxy(clientFlow: clientFlow, proxyConnection: proxyConnection, destination: target, port: targetPort, username: hop.username, password: hop.password, onTunnel: onTunnel)
         case "http":
-            handleHTTPProxy(clientFlow: flow, proxyConnection: proxyConnection, destination: destination, port: port, username: config.username, password: config.password)
+            handleHTTPProxy(clientFlow: clientFlow, proxyConnection: proxyConnection, destination: target, port: targetPort, username: hop.username, password: hop.password, onTunnel: onTunnel)
         default:
-            log("unsupported proxy type: \(config.type)", level: "ERROR")
-            flow.closeReadWithError(nil)
-            flow.closeWriteWithError(nil)
+            log("unsupported proxy type: \(hop.type)", level: "ERROR")
+            closeRelay(clientFlow, proxyConnection, error: FlowFailure.refused)
         }
     }
     
-    private func handleSOCKS5Proxy(clientFlow: NEAppProxyTCPFlow, proxyConnection: NWTCPConnection, destination: String, port: UInt16, username: String?, password: String?) {
+    private func handleSOCKS5Proxy(clientFlow: NEAppProxyTCPFlow, proxyConnection: NWTCPConnection, destination: String, port: UInt16, username: String?, password: String?, onTunnel: @escaping (Data?) -> Void) {
         var greeting: [UInt8]
         if username != nil && password != nil {
             greeting = [0x05, 0x02, 0x00, 0x02]
@@ -1463,8 +1585,8 @@ class AppProxyProvider: NETransparentProxyProvider {
         proxyConnection.write(greetingData) { [weak self] error in
             if let error = error {
                 self?.log("SOCKS5 greeting write failed: \(error.localizedDescription)", level: "ERROR")
-                clientFlow.closeReadWithError(error)
-                clientFlow.closeWriteWithError(error)
+                clientFlow.closeReadWithError(FlowFailure.proxyUnreachable)
+                clientFlow.closeWriteWithError(FlowFailure.proxyUnreachable)
                 proxyConnection.cancel()
                 return
             }
@@ -1474,16 +1596,16 @@ class AppProxyProvider: NETransparentProxyProvider {
                 
                 if let error = error {
                     self.log("SOCKS5 greeting response failed: \(error.localizedDescription)", level: "ERROR")
-                    clientFlow.closeReadWithError(error)
-                    clientFlow.closeWriteWithError(error)
+                    clientFlow.closeReadWithError(FlowFailure.proxyUnreachable)
+                    clientFlow.closeWriteWithError(FlowFailure.proxyUnreachable)
                     proxyConnection.cancel()
                     return
                 }
                 
                 guard let data = data, data.count == 2 else {
                     self.log("SOCKS5 invalid greeting response", level: "ERROR")
-                    clientFlow.closeReadWithError(nil)
-                    clientFlow.closeWriteWithError(nil)
+                    clientFlow.closeReadWithError(FlowFailure.proxyUnreachable)
+                    clientFlow.closeWriteWithError(FlowFailure.proxyUnreachable)
                     proxyConnection.cancel()
                     return
                 }
@@ -1493,31 +1615,31 @@ class AppProxyProvider: NETransparentProxyProvider {
                 
                 if version != 0x05 {
                     self.log("SOCKS5 invalid version: \(version)", level: "ERROR")
-                    clientFlow.closeReadWithError(nil)
-                    clientFlow.closeWriteWithError(nil)
+                    clientFlow.closeReadWithError(FlowFailure.proxyUnreachable)
+                    clientFlow.closeWriteWithError(FlowFailure.proxyUnreachable)
                     proxyConnection.cancel()
                     return
                 }
                 
                 if method == 0x00 {
-                    self.sendSOCKS5ConnectRequest(clientFlow: clientFlow, proxyConnection: proxyConnection, destination: destination, port: port)
+                    self.sendSOCKS5ConnectRequest(clientFlow: clientFlow, proxyConnection: proxyConnection, destination: destination, port: port, onTunnel: onTunnel)
                 } else if method == 0x02 {
-                    self.sendSOCKS5Auth(clientFlow: clientFlow, proxyConnection: proxyConnection, destination: destination, port: port, username: username ?? "", password: password ?? "")
+                    self.sendSOCKS5Auth(clientFlow: clientFlow, proxyConnection: proxyConnection, destination: destination, port: port, username: username ?? "", password: password ?? "", onTunnel: onTunnel)
                 } else {
                     self.log("SOCKS5 no acceptable auth method: \(method)", level: "ERROR")
-                    clientFlow.closeReadWithError(nil)
-                    clientFlow.closeWriteWithError(nil)
+                    clientFlow.closeReadWithError(FlowFailure.refused)
+                    clientFlow.closeWriteWithError(FlowFailure.refused)
                     proxyConnection.cancel()
                 }
             }
         }
     }
     
-    private func sendSOCKS5Auth(clientFlow: NEAppProxyTCPFlow, proxyConnection: NWTCPConnection, destination: String, port: UInt16, username: String, password: String) {
+    private func sendSOCKS5Auth(clientFlow: NEAppProxyTCPFlow, proxyConnection: NWTCPConnection, destination: String, port: UInt16, username: String, password: String, onTunnel: @escaping (Data?) -> Void) {
         let user = Array(username.utf8), pass = Array(password.utf8)
         guard user.count <= 255, pass.count <= 255 else {
             log("SOCKS5 credentials too long", level: "ERROR")
-            closeRelay(clientFlow, proxyConnection)
+            closeRelay(clientFlow, proxyConnection, error: FlowFailure.refused)
             return
         }
         var authData = Data()
@@ -1530,8 +1652,8 @@ class AppProxyProvider: NETransparentProxyProvider {
         proxyConnection.write(authData) { [weak self] error in
             if let error = error {
                 self?.log("SOCKS5 auth write failed: \(error.localizedDescription)", level: "ERROR")
-                clientFlow.closeReadWithError(error)
-                clientFlow.closeWriteWithError(error)
+                clientFlow.closeReadWithError(FlowFailure.proxyUnreachable)
+                clientFlow.closeWriteWithError(FlowFailure.proxyUnreachable)
                 proxyConnection.cancel()
                 return
             }
@@ -1541,26 +1663,26 @@ class AppProxyProvider: NETransparentProxyProvider {
                 
                 if let error = error {
                     self.log("SOCKS5 auth response failed: \(error.localizedDescription)", level: "ERROR")
-                    clientFlow.closeReadWithError(error)
-                    clientFlow.closeWriteWithError(error)
+                    clientFlow.closeReadWithError(FlowFailure.proxyUnreachable)
+                    clientFlow.closeWriteWithError(FlowFailure.proxyUnreachable)
                     proxyConnection.cancel()
                     return
                 }
                 
                 guard let data = data, data.count == 2, data[1] == 0x00 else {
                     self.log("SOCKS5 auth failed", level: "ERROR")
-                    clientFlow.closeReadWithError(nil)
-                    clientFlow.closeWriteWithError(nil)
+                    clientFlow.closeReadWithError(FlowFailure.refused)
+                    clientFlow.closeWriteWithError(FlowFailure.refused)
                     proxyConnection.cancel()
                     return
                 }
                 
-                self.sendSOCKS5ConnectRequest(clientFlow: clientFlow, proxyConnection: proxyConnection, destination: destination, port: port)
+                self.sendSOCKS5ConnectRequest(clientFlow: clientFlow, proxyConnection: proxyConnection, destination: destination, port: port, onTunnel: onTunnel)
             }
         }
     }
     
-    private func sendSOCKS5ConnectRequest(clientFlow: NEAppProxyTCPFlow, proxyConnection: NWTCPConnection, destination: String, port: UInt16) {
+    private func sendSOCKS5ConnectRequest(clientFlow: NEAppProxyTCPFlow, proxyConnection: NWTCPConnection, destination: String, port: UInt16, onTunnel: @escaping (Data?) -> Void) {
         var request = Data()
         request.append(0x05)
         request.append(0x01)
@@ -1576,7 +1698,7 @@ class AppProxyProvider: NETransparentProxyProvider {
             let hostBytes = Array(destination.utf8)
             guard hostBytes.count <= 255 else {
                 log("SOCKS5 destination name too long", level: "ERROR")
-                closeRelay(clientFlow, proxyConnection)
+                closeRelay(clientFlow, proxyConnection, error: FlowFailure.refused)
                 return
             }
             request.append(0x03)
@@ -1590,8 +1712,8 @@ class AppProxyProvider: NETransparentProxyProvider {
         proxyConnection.write(request) { [weak self] error in
             if let error = error {
                 self?.log("SOCKS5 connect write failed: \(error.localizedDescription)", level: "ERROR")
-                clientFlow.closeReadWithError(error)
-                clientFlow.closeWriteWithError(error)
+                clientFlow.closeReadWithError(FlowFailure.proxyUnreachable)
+                clientFlow.closeWriteWithError(FlowFailure.proxyUnreachable)
                 proxyConnection.cancel()
                 return
             }
@@ -1600,19 +1722,19 @@ class AppProxyProvider: NETransparentProxyProvider {
                 guard let self = self else { return }
                 switch reply {
                 case .success:
-                    self.relayData(clientFlow: clientFlow, proxyConnection: proxyConnection)
+                    onTunnel(nil)
                 case .rejected(let rep):
                     self.log("SOCKS5 connect rejected, REP=0x\(String(format: "%02x", rep)) (\(self.socksReplyReason(rep)))", level: "ERROR")
-                    self.closeRelay(clientFlow, proxyConnection)
+                    self.closeRelay(clientFlow, proxyConnection, error: FlowFailure.socks(rep))
                 case .failed(let reason):
                     self.log("SOCKS5 connect failed: \(reason)", level: "ERROR")
-                    self.closeRelay(clientFlow, proxyConnection)
+                    self.closeRelay(clientFlow, proxyConnection, error: FlowFailure.proxyUnreachable)
                 }
             }
         }
     }
     
-    private func handleHTTPProxy(clientFlow: NEAppProxyTCPFlow, proxyConnection: NWTCPConnection, destination: String, port: UInt16, username: String?, password: String?) {
+    private func handleHTTPProxy(clientFlow: NEAppProxyTCPFlow, proxyConnection: NWTCPConnection, destination: String, port: UInt16, username: String?, password: String?, onTunnel: @escaping (Data?) -> Void) {
         // ipv6 literals must be bracketed in the request line and Host header
         let host = IPv6Address(destination) != nil ? "[\(destination)]" : destination
         var request = "CONNECT \(host):\(port) HTTP/1.1\r\n"
@@ -1630,8 +1752,8 @@ class AppProxyProvider: NETransparentProxyProvider {
         
         guard let requestData = request.data(using: .utf8) else {
             log("HTTP CONNECT request encoding failed", level: "ERROR")
-            clientFlow.closeReadWithError(nil)
-            clientFlow.closeWriteWithError(nil)
+            clientFlow.closeReadWithError(FlowFailure.refused)
+            clientFlow.closeWriteWithError(FlowFailure.refused)
             proxyConnection.cancel()
             return
         }
@@ -1639,8 +1761,8 @@ class AppProxyProvider: NETransparentProxyProvider {
         proxyConnection.write(requestData) { [weak self] error in
             if let error = error {
                 self?.log("HTTP CONNECT write failed: \(error.localizedDescription)", level: "ERROR")
-                clientFlow.closeReadWithError(error)
-                clientFlow.closeWriteWithError(error)
+                clientFlow.closeReadWithError(FlowFailure.proxyUnreachable)
+                clientFlow.closeWriteWithError(FlowFailure.proxyUnreachable)
                 proxyConnection.cancel()
                 return
             }
@@ -1650,10 +1772,10 @@ class AppProxyProvider: NETransparentProxyProvider {
                 // any 2xx opens the tunnel, a "200" somewhere else in the reply
                 // (407 with Content-Length: 200) used to count as success
                 if let status = status, (200...299).contains(status) {
-                    self.relayData(clientFlow: clientFlow, proxyConnection: proxyConnection, initialData: leftover)
+                    onTunnel(leftover)
                 } else {
                     self.log("HTTP CONNECT failed: \(detail)", level: "ERROR")
-                    self.closeRelay(clientFlow, proxyConnection)
+                    self.closeRelay(clientFlow, proxyConnection, error: FlowFailure.http(status))
                 }
             }
         }
@@ -1750,19 +1872,24 @@ class AppProxyProvider: NETransparentProxyProvider {
         }
     }
     
-    private func findMatchingRule(bundleId: String, processName: String?, destination: String, port: UInt16, connectionProtocol: RuleProtocol, checkIpPort: Bool, domains: [String] = []) -> ProxyRule? {
+    private func findMatchingRule(bundleId: String, processName: String?, executablePath: String? = nil, destination: String, port: UInt16, connectionProtocol: RuleProtocol, checkIpPort: Bool, domains: [String] = []) -> ProxyRule? {
         rulesLock.lock()
         let currentRules = rules
         rulesLock.unlock()
         if currentRules.isEmpty { return nil }
 
-        let flowProcess = ProxyRule.FlowProcess(bundleId: bundleId, processName: processName)
+        let flowProcess = ProxyRule.FlowProcess(bundleId: bundleId, processName: processName, executablePath: executablePath)
         let domainChars = domains.map { (name: $0, chars: Array($0)) }
 
         var wildcardRule: ProxyRule? = nil
+        let isLoopbackDestination = checkIpPort && ProxyRule.isLoopback(destination)
 
         for (rule, m) in currentRules {
             guard rule.enabled else { continue }
+
+            // a loopback destination only matches rules that opt in (udp has no destination here and
+            // loopback udp is never delivered, see startProxy)
+            if checkIpPort && !rule.includeLocalhost && isLoopbackDestination { continue }
 
             if rule.ruleProtocol != .both && rule.ruleProtocol != connectionProtocol {
                 continue
@@ -1799,9 +1926,10 @@ class AppProxyProvider: NETransparentProxyProvider {
         return wildcardRule
     }
     
-    private func sendLogToApp(protocol: String, process: String, destination: String, port: String, proxy: String) {
+    // the proxy label is only built when the log is on
+    private func sendLogToApp(protocol: String, process: String, destination: String, port: String, proxy: @autoclosure () -> String) {
         guard trafficLoggingEnabled else { return }
-        appendLog(.connection(proto: `protocol`, process: process, destination: destination, port: port, proxy: proxy))
+        appendLog(.connection(proto: `protocol`, process: process, destination: destination, port: port, proxy: proxy()))
     }
 }
 

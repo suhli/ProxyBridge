@@ -570,7 +570,7 @@ BOOL ModernMain_Init(HWND mainHwnd, HINSTANCE hInst, int dpi,
         ListView_SetExtendedListViewStyle(g_hRulesLv, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_LABELTIP);
         if (g_hRowImgList) ListView_SetImageList(g_hRulesLv, g_hRowImgList, LVSIL_SMALL);
         SendMessageW(g_hRulesLv, WM_SETFONT, (WPARAM)g_hUiFont, TRUE);
-        static const int rw[8] = { 44, 78, 160, 200, 180, 86, 66, 92 };
+        static const int rw[8] = { 44, 78, 150, 180, 160, 80, 62, 168 };
         LVCOLUMNW col; ZeroMemory(&col, sizeof(col));
         col.mask = LVCF_TEXT | LVCF_WIDTH;
         for (int i = 0; i < 8; i++) {
@@ -757,7 +757,32 @@ void ModernMain_RefreshRules(const PBProfile *profile)
         ListView_SetItemText(g_hRulesLv, i, 4, (LPWSTR)r->hosts);
         ListView_SetItemText(g_hRulesLv, i, 5, (LPWSTR)r->ports);
         ListView_SetItemText(g_hRulesLv, i, 6, (LPWSTR)r->proto);
-        ListView_SetItemText(g_hRulesLv, i, 7, (LPWSTR)r->action);
+        if (_wcsicmp(r->action, L"PROXY") == 0) {
+            wchar_t actBuf[192];
+            UINT32 want = r->cfgStoredId ? r->cfgStoredId : PB_EffectiveDefaultCfg(profile);
+            const PBConfig *cfg = NULL;
+            for (int k = 0; k < profile->cfgCount; k++) {
+                if (profile->cfg[k].storedId == want) { cfg = &profile->cfg[k]; break; }
+            }
+            if (cfg) {
+                const wchar_t *nm = cfg->name[0] ? cfg->name : (PB_IS_CHAIN(cfg) ? L"Chain" : cfg->host);
+                const wchar_t *tag = PB_IS_CHAIN(cfg) ? L" [CHAIN]" : L"";
+                if (!r->cfgStoredId) {
+                    _snwprintf_s(actBuf, ARRAYSIZE(actBuf), _TRUNCATE, L"%s: %s%s",
+                                 g_zhLang ? L"默认" : L"Default", nm, tag);
+                } else {
+                    _snwprintf_s(actBuf, ARRAYSIZE(actBuf), _TRUNCATE, L"%s%s", nm, tag);
+                }
+            } else if (r->cfgStoredId) {
+                _snwprintf_s(actBuf, ARRAYSIZE(actBuf), _TRUNCATE, L"#%u (%s)",
+                             (unsigned)r->cfgStoredId, g_zhLang ? L"已删除" : L"missing");
+            } else {
+                lstrcpynW(actBuf, r->action, ARRAYSIZE(actBuf));
+            }
+            ListView_SetItemText(g_hRulesLv, i, 7, actBuf);
+        } else {
+            ListView_SetItemText(g_hRulesLv, i, 7, (LPWSTR)r->action);
+        }
     }
 
     if (prevSel >= 0 && prevSel < g_ruleCountCached) {
@@ -1335,6 +1360,14 @@ BOOL ModernMain_ResolveRuleForApp(const PBProfile *profile, const wchar_t *appNa
         if (!RuleProcMatchesAppW(r->proc, appName)) continue;
 
         if (_wcsicmp(r->action, L"PROXY") == 0) {
+            // In v4.4.0+, a rule referencing a deleted proxy config falls back to DIRECT.
+            if (r->cfgStoredId != 0) {
+                BOOL foundCfg = FALSE;
+                for (int k = 0; k < profile->cfgCount; k++) {
+                    if (profile->cfg[k].storedId == r->cfgStoredId) { foundCfg = TRUE; break; }
+                }
+                if (!foundCfg) continue;
+            }
             if (ruleOut && ruleCch > 0) {
                 lstrcpynW(ruleOut, r->name[0] ? r->name : L"Proxy", (int)ruleCch);
             }
