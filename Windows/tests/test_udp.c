@@ -95,12 +95,22 @@ static BOOL wait_assoc(int n) { for (int i = 0; i < 100 && g_assoc_n < n; i++) S
 /* One datagram on any association: which one, from where. */
 static int fake_recv(char* buf, int* len, struct sockaddr_in* from)
 {
-    fd_set r; FD_ZERO(&r);
-    for (int i = 0; i < g_assoc_n; i++) FD_SET(g_udp[i], &r);
-    struct timeval tv = { 2, 0 };
-    if (select(0, &r, NULL, NULL, &tv) <= 0) return -1;
-    for (int i = 0; i < g_assoc_n; i++)
-        if (FD_ISSET(g_udp[i], &r)) { int fl = sizeof *from; *len = recvfrom(g_udp[i], buf, 2048, 0, (struct sockaddr*)from, &fl); return i; }
+    for (int tries = 0; tries < 8; tries++)
+    {
+        fd_set r; FD_ZERO(&r);
+        for (int i = 0; i < g_assoc_n; i++) FD_SET(g_udp[i], &r);
+        struct timeval tv = { 2, 0 };
+        if (select(0, &r, NULL, NULL, &tv) <= 0) return -1;
+        for (int i = 0; i < g_assoc_n; i++)
+        {
+            if (FD_ISSET(g_udp[i], &r))
+            {
+                int fl = sizeof *from;
+                int got = recvfrom(g_udp[i], buf, 2048, 0, (struct sockaddr*)from, &fl);
+                if (got > 0) { *len = got; return i; }
+            }
+        }
+    }
     return -1;
 }
 
@@ -111,15 +121,20 @@ static int hdr4(char* b, const char* ip, UINT16 port, const char* data)
     size_t n = strlen(data); memcpy(b + 10, data, n); return 10 + (int)n;
 }
 
-static SOCKET app_socket(UINT16* port, UINT32 peer, UINT16 peer_port, UINT32 cfg)
+static SOCKET app_socket_pid(UINT16* port, UINT32 peer, UINT16 peer_port, UINT32 cfg, DWORD pid)
 {
     SOCKET s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
     struct sockaddr_in a = {0}; int al = sizeof a;
     a.sin_family = AF_INET; a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     bind(s, (struct sockaddr*)&a, sizeof a); getsockname(s, (struct sockaddr*)&a, &al);
     *port = ntohs(a.sin_port);
-    add_connection(*port, TRUE, htonl(INADDR_LOOPBACK), peer, peer_port, cfg, GetCurrentProcessId(), 0);   /* what the WinDivert thread records */
+    add_connection(*port, TRUE, htonl(INADDR_LOOPBACK), peer, peer_port, cfg, pid, 0);   /* what the WinDivert thread records */
     return s;
+}
+
+static SOCKET app_socket(UINT16* port, UINT32 peer, UINT16 peer_port, UINT32 cfg)
+{
+    return app_socket_pid(port, peer, peer_port, cfg, GetCurrentProcessId());
 }
 
 /* What the WinDivert thread delivers to the relay: the datagram with the header of its real destination. */
@@ -183,7 +198,7 @@ static void test_relay(void)
     HANDLE fp = CreateThread(NULL, 0, fake_proxy, NULL, 0, NULL);
 
     UINT32 cfg = ProxyBridge_AddProxyConfig(PROXY_TYPE_SOCKS5, "127.0.0.1", ntohs(la.sin_port), "", "", FALSE);
-    ProxyBridge_AddRule("*", "*", "*", "*", RULE_PROTOCOL_UDP, RULE_ACTION_PROXY, cfg, FALSE);
+    UINT32 rid = ProxyBridge_AddRule("*", "*", "*", "*", RULE_PROTOCOL_UDP, RULE_ACTION_PROXY, cfg, FALSE);
     running = TRUE;
     HANDLE relay = CreateThread(NULL, 0, udp_relay_server, NULL, 0, NULL);
     CHECK(wait_assoc(2));                                          /* the shared association and one spare, made ahead */
@@ -258,6 +273,120 @@ static void test_relay(void)
     closesocket(A); closesocket(B); closesocket(D);
     WaitForSingleObject(fp, 2000);
     for (int i = 0; i < g_assoc_n; i++) { closesocket(g_tcp[i]); closesocket(g_udp[i]); }
+    ProxyBridge_DeleteRule(rid);
+    ProxyBridge_DeleteProxyConfig(cfg);
+    remove_connection(pa, TRUE, FALSE);
+    remove_connection(pb, TRUE, FALSE);
+    remove_connection(pd, TRUE, FALSE);
+}
+
+static void test_relay_identity_and_ambiguity(void)
+{
+    /* Test 1: Port reuse / PID rotation closes old dedicated association; late reply is dropped and not credited.
+       Test 2: Two DIFFERENT PIDs riding the shared association to the exact same remote endpoint ->
+               ambiguous reply is dropped (neither receives it, neither gets rx_bytes credited).
+       Test 3: Proxy unavailable -> no tx_bytes credited to pid_stats! */
+    g_assoc_n = 0;
+    g_udp_session_idle_ms = 60000;
+    pick_free_udp_relay_port();
+    pid_stats_reset();
+    g_listener = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in la = {0}; int ll = sizeof la;
+    la.sin_family = AF_INET; la.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    bind(g_listener, (struct sockaddr*)&la, sizeof la); getsockname(g_listener, (struct sockaddr*)&la, &ll); listen(g_listener, 8);
+    g_max_accept = 3;   /* 0=shared, 1=spare(A), 2=spare(A after port reuse); then proxy refuses -> C1 & C2 ride shared */
+    HANDLE fp = CreateThread(NULL, 0, fake_proxy, NULL, 0, NULL);
+
+    UINT32 cfg = ProxyBridge_AddProxyConfig(PROXY_TYPE_SOCKS5, "127.0.0.1", ntohs(la.sin_port), "", "", FALSE);
+    UINT32 rid = ProxyBridge_AddRule("*", "*", "*", "*", RULE_PROTOCOL_UDP, RULE_ACTION_PROXY, cfg, FALSE);
+    running = TRUE;
+    HANDLE relay = CreateThread(NULL, 0, udp_relay_server, NULL, 0, NULL);
+    CHECK(wait_assoc(2));
+
+    const DWORD pid1 = 50001, pid2 = 50002, pid3 = 50003;
+    UINT32 peer = inet_addr("10.5.5.5");
+    UINT16 pa, pc1, pc2;
+    SOCKET A = app_socket_pid(&pa, peer, 5353, cfg, pid1);
+    app_send(A, "10.5.5.5", 5353, "aa");
+    char b[2048]; int n = 0; struct sockaddr_in sessA;
+    int assocA = fake_recv(b, &n, &sessA);
+    CHECK(assocA == 1 && wait_assoc(3));
+
+    /* Port pa reused by pid2 -> rotates dedicated assoc; late reply on old assocA must NOT reach A or credit pid2 */
+    add_connection(pa, TRUE, htonl(INADDR_LOOPBACK), peer, 5353, cfg, pid2, 0);
+    app_send(A, "10.5.5.5", 5353, "bbb");
+    struct sockaddr_in sessA2;
+    int assocA2 = fake_recv(b, &n, &sessA2);
+    CHECK(assocA2 == 2 && sessA2.sin_port != sessA.sin_port);
+    proxy_reply(assocA, &sessA, "10.5.5.5", 5353, "late");
+    CHECK(app_silent(A));
+    {
+        PidTrafficEntry st1 = {0}, st2 = {0};
+        CHECK(find_pid_stat(pid1, &st1) && st1.tx_bytes == 2 && st1.rx_bytes == 0 && st1.active_conns == 0);
+        CHECK(find_pid_stat(pid2, &st2) && st2.tx_bytes == 3 && st2.rx_bytes == 0 && st2.active_conns == 1);
+    }
+
+    /* No spare left -> C1 (pid2) and C2 (pid3) both ride shared assoc (0) to the exact same remote endpoint */
+    Sleep(300);
+    SOCKET C1 = app_socket_pid(&pc1, peer, 5353, cfg, pid2);
+    SOCKET C2 = app_socket_pid(&pc2, peer, 5353, cfg, pid3);
+    app_send(C1, "10.5.5.5", 5353, "c1");
+    struct sockaddr_in shFrom;
+    CHECK(fake_recv(b, &n, &shFrom) == 0);
+    app_send(C2, "10.5.5.5", 5353, "c2");
+    CHECK(fake_recv(b, &n, &shFrom) == 0);
+
+    /* Reply on shared assoc matches both pid2 and pid3 -> ambiguous cross-PID reply MUST be dropped and NOT credited! */
+    proxy_reply(0, &shFrom, "10.5.5.5", 5353, "ambig");
+    CHECK(app_silent(C1) && app_silent(C2));
+    {
+        PidTrafficEntry st2 = {0}, st3 = {0};
+        CHECK(find_pid_stat(pid2, &st2) && st2.tx_bytes == 5 && st2.rx_bytes == 0);
+        CHECK(find_pid_stat(pid3, &st3) && st3.tx_bytes == 2 && st3.rx_bytes == 0);
+    }
+
+    running = FALSE;
+    CHECK(WaitForSingleObject(relay, 15000) == WAIT_OBJECT_0);
+    closesocket(A); closesocket(C1); closesocket(C2);
+    WaitForSingleObject(fp, 2000);
+    for (int i = 0; i < g_assoc_n; i++) { closesocket(g_tcp[i]); closesocket(g_udp[i]); }
+    ProxyBridge_DeleteRule(rid);
+    ProxyBridge_DeleteRule(rid);
+    ProxyBridge_DeleteProxyConfig(cfg);
+    remove_connection(pa, TRUE, FALSE);
+    remove_connection(pc1, TRUE, FALSE);
+    remove_connection(pc2, TRUE, FALSE);
+
+    /* Unavailable proxy: sending UDP datagram MUST NOT credit tx_bytes to pid_stats */
+    pick_free_udp_relay_port();
+    pid_stats_reset();
+    SOCKET dead = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in da = {0}; int dl = sizeof da;
+    da.sin_family = AF_INET; da.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    bind(dead, (struct sockaddr*)&da, sizeof da); getsockname(dead, (struct sockaddr*)&da, &dl);
+    UINT16 closed_port = ntohs(da.sin_port);
+    closesocket(dead);
+
+    UINT32 bad_cfg = ProxyBridge_AddProxyConfig(PROXY_TYPE_SOCKS5, "127.0.0.1", closed_port, "", "", FALSE);
+    UINT32 bad_rid = ProxyBridge_AddRule("*", "*", "*", "*", RULE_PROTOCOL_UDP, RULE_ACTION_PROXY, bad_cfg, FALSE);
+    running = TRUE;
+    relay = CreateThread(NULL, 0, udp_relay_server, NULL, 0, NULL);
+    Sleep(200);
+    UINT16 pf = 0;
+    SOCKET F = app_socket_pid(&pf, peer, 53, bad_cfg, 50009);
+    app_send(F, "10.5.5.5", 53, "dropped_payload");
+    Sleep(300);
+    running = FALSE;
+    CHECK(WaitForSingleObject(relay, 15000) == WAIT_OBJECT_0);
+    {
+        PidTrafficEntry st = {0};
+        BOOL has = find_pid_stat(50009, &st);
+        CHECK(!has || (st.tx_bytes == 0 && st.rx_bytes == 0 && st.active_conns == 0));
+    }
+    closesocket(F);
+    remove_connection(pf, TRUE, FALSE);
+    ProxyBridge_DeleteRule(bad_rid);
+    ProxyBridge_DeleteProxyConfig(bad_cfg);
 }
 
 int main(void)
@@ -266,5 +395,6 @@ int main(void)
     InitializeSRWLock(&lock);
     test_headers();
     test_relay();
+    test_relay_identity_and_ambiguity();
     return pbtest_done("test_udp");
 }

@@ -2,6 +2,14 @@
 
 // Connection tracking: the connection table and logged connections.
 
+static volatile LONG64 g_conntrack_flow_seq = 0;
+
+static UINT64 next_flow_id(void)
+{
+    UINT64 id = (UINT64)InterlockedIncrement64(&g_conntrack_flow_seq);
+    return id ? id : (UINT64)InterlockedIncrement64(&g_conntrack_flow_seq);
+}
+
 void add_connection(UINT16 src_port, BOOL is_udp, UINT32 src_ip, UINT32 dest_ip, UINT16 dest_port, UINT32 proxy_config_id, DWORD pid, UINT32 rule_id)
 {
     AcquireSRWLockExclusive(&lock);
@@ -22,6 +30,9 @@ void add_connection(UINT16 src_port, BOOL is_udp, UINT32 src_ip, UINT32 dest_ip,
             existing->proxy_config_id = proxy_config_id;
             existing->is_tracked = TRUE;
             existing->fin_flags = 0;
+            existing->flow_id = next_flow_id();
+            InterlockedExchange64(&existing->up_bytes, 0);
+            InterlockedExchange64(&existing->down_bytes, 0);
             existing->last_activity = GetTickCount64();
             ReleaseSRWLockExclusive(&lock);
             return;
@@ -45,6 +56,7 @@ void add_connection(UINT16 src_port, BOOL is_udp, UINT32 src_ip, UINT32 dest_ip,
     conn->proxy_config_id = proxy_config_id;
     conn->is_tracked = TRUE;
     conn->is_ipv6 = FALSE;
+    conn->flow_id = next_flow_id();
     conn->last_activity = GetTickCount64();
 
     conn->next = connection_hash_table[hash];
@@ -70,6 +82,9 @@ void add_connection_v6(UINT16 src_port, BOOL is_udp, const UINT8 src_ip6[16], co
             existing->proxy_config_id = proxy_config_id;
             existing->is_tracked = TRUE;
             existing->fin_flags = 0;
+            existing->flow_id = next_flow_id();
+            InterlockedExchange64(&existing->up_bytes, 0);
+            InterlockedExchange64(&existing->down_bytes, 0);
             existing->last_activity = GetTickCount64();
             ReleaseSRWLockExclusive(&lock);
             return;
@@ -95,6 +110,7 @@ void add_connection_v6(UINT16 src_port, BOOL is_udp, const UINT8 src_ip6[16], co
     conn->orig_dest_port = dest_port;
     conn->proxy_config_id = proxy_config_id;
     conn->is_tracked = TRUE;
+    conn->flow_id = next_flow_id();
     conn->last_activity = GetTickCount64();
     conn->next = connection_hash_table[hash];
     connection_hash_table[hash] = conn;
@@ -130,7 +146,7 @@ BOOL get_connection_full_v6_x(UINT16 src_port, BOOL is_udp, UINT8 dest_ip6[16], 
     return found;
 }
 
-BOOL udp_flow_get(UINT16 port, BOOL is_ipv6, UINT32 up, UINT32 down, UINT32 *proxy_config_id, DWORD *pid, UINT8 app_ip[16])
+BOOL udp_flow_get(UINT16 port, BOOL is_ipv6, UINT32 up, UINT32 down, UINT32 *proxy_config_id, DWORD *pid, UINT64 *flow_id, UINT8 app_ip[16])
 {
     BOOL found = FALSE;
     DWORD stat_pid = 0;
@@ -140,6 +156,7 @@ BOOL udp_flow_get(UINT16 port, BOOL is_ipv6, UINT32 up, UINT32 down, UINT32 *pro
         if (c->src_port != port || !c->is_udp || !c->is_ipv6 != !is_ipv6) continue;
         if (proxy_config_id != NULL) *proxy_config_id = c->proxy_config_id;
         if (pid != NULL) *pid = c->pid;
+        if (flow_id != NULL) *flow_id = c->flow_id;
         stat_pid = c->pid;
         if (app_ip != NULL) { if (is_ipv6) memcpy(app_ip, c->src_ip6, 16); else memcpy(app_ip, &c->src_ip, 4); }
         if (up) InterlockedExchangeAdd64(&c->up_bytes, (LONG64)up);
@@ -151,6 +168,24 @@ BOOL udp_flow_get(UINT16 port, BOOL is_ipv6, UINT32 up, UINT32 down, UINT32 *pro
     ReleaseSRWLockShared(&lock);
     if (found && (up || down))
         pid_stats_add_bytes(stat_pid, up, down);
+    return found;
+}
+
+BOOL udp_flow_acct(UINT16 port, BOOL is_ipv6, UINT64 flow_id, UINT32 up, UINT32 down)
+{
+    BOOL found = FALSE;
+    AcquireSRWLockShared(&lock);
+    for (CONNECTION_INFO *c = connection_hash_table[port % CONNECTION_HASH_SIZE]; c != NULL; c = c->next)
+    {
+        if (c->src_port != port || !c->is_udp || !c->is_ipv6 != !is_ipv6) continue;
+        if (flow_id != 0 && c->flow_id != flow_id) break;   // port was reused by a newer flow
+        if (up) InterlockedExchangeAdd64(&c->up_bytes, (LONG64)up);
+        if (down) InterlockedExchangeAdd64(&c->down_bytes, (LONG64)down);
+        InterlockedExchange64((LONGLONG volatile*)&c->last_activity, (LONGLONG)GetTickCount64());
+        found = TRUE;
+        break;
+    }
+    ReleaseSRWLockShared(&lock);
     return found;
 }
 

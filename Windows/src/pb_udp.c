@@ -14,6 +14,8 @@
 #define UDP_SESS_BUCKETS    1024
 #define UDP_POLL_MAX        (2 + 2 * MAX_PROXY_CONFIGS + 2 * UDP_MAX_SESSIONS)
 
+DWORD g_udp_session_idle_ms = UDP_SESSION_IDLE_MS;
+
 typedef struct { SOCKET ctrl, udp; struct sockaddr_in relay; UINT32 proxy_ip; UINT16 port; } UDP_ASSOC;
 
 typedef struct {
@@ -26,6 +28,7 @@ typedef struct {
 typedef struct UDP_SESSION {
     UINT16 port; BOOL v6;            // the app socket
     UINT8 app_ip[16];
+    UINT64 flow_id;                  // conntrack flow identity (rotates on port reuse / socket reopen)
     UINT32 cfg, gen; DWORD pid;
     UDP_ASSOC a;                     // own association; a.udp == INVALID_SOCKET: rides the shared one
     UINT8 last[22];                  // shared only: header of the last datagram sent, to match the replies
@@ -244,11 +247,11 @@ static void sess_close(UDP_SESSION *s)
     g_dirty = TRUE;
 }
 
-static UDP_SESSION *sess_new(UINT16 port, BOOL v6, const PROXY_CONFIG *c, DWORD pid, const UINT8 app_ip[16])
+static UDP_SESSION *sess_new(UINT16 port, BOOL v6, const PROXY_CONFIG *c, DWORD pid, UINT64 flow_id, const UINT8 app_ip[16])
 {
     UDP_SESSION *s = (UDP_SESSION *)calloc(1, sizeof(*s));
     if (s == NULL) return NULL;
-    s->port = port; s->v6 = v6; s->cfg = c->config_id; s->gen = c->gen; s->pid = pid;
+    s->port = port; s->v6 = v6; s->cfg = c->config_id; s->gen = c->gen; s->pid = pid; s->flow_id = flow_id;
     memcpy(s->app_ip, app_ip, 16);
     s->a.ctrl = s->a.udp = INVALID_SOCKET;
     if (g_own_n < UDP_MAX_SESSIONS)
@@ -284,20 +287,37 @@ static BOOL shared_of(UINT32 cfg, UDP_ASSOC *out)
     return ok;
 }
 
+static ULONGLONG g_udp_ambig_log_tick = 0;
+
 // A datagram from an app socket, already carrying the SOCKS5 header of its real destination.
 static void from_app(BOOL v6, UINT16 port, UINT8 *buf, int n)
 {
     int h = hdr_len(v6);
     if (n < h || buf[3] != (v6 ? SOCKS5_ATYP_IPV6 : SOCKS5_ATYP_IPV4)) return;
-    UINT32 cfg_id = 0; DWORD pid = 0; UINT8 app[16] = {0};
-    BOOL known = udp_flow_get(port, v6, (UINT32)(n - h), 0, &cfg_id, &pid, app);
+    UINT32 cfg_id = 0; DWORD pid = 0; UINT64 flow_id = 0; UINT8 app[16] = {0};
+    BOOL known = udp_flow_get(port, v6, 0, 0, &cfg_id, &pid, &flow_id, app);
     PROXY_CONFIG *c = known ? find_proxy_config(cfg_id) : NULL;
     UDP_SESSION *s = sess_find(port, v6);
-    // the flow now goes to another proxy, or the port belongs to another program: start over
-    if (s && c && (c->config_id != s->cfg || pid != s->pid)) { sess_close(s); s = NULL; }
-    if (s == NULL && c && c->type == PROXY_TYPE_SOCKS5) s = sess_new(port, v6, c, pid, app);
+
+    if (!known)
+    {
+        // Conntrack entry expired or was removed: close any stale session rather than forwarding under stale identity.
+        if (s != NULL) sess_close(s);
+        return;
+    }
+
+    // Rotate session whenever proxy, proxy generation, PID, flow identity, or local IP changed.
+    if (s && (c == NULL || c->type != PROXY_TYPE_SOCKS5 || c->config_id != s->cfg || c->gen != s->gen ||
+              pid != s->pid || flow_id != s->flow_id || memcmp(app, s->app_ip, v6 ? 16 : 4) != 0))
+    {
+        log_message("[UDP] Session identity changed on port %u (pid %lu->%lu, flow %llu->%llu); closing old association",
+                    (unsigned)port, (unsigned long)s->pid, (unsigned long)pid,
+                    (unsigned long long)s->flow_id, (unsigned long long)flow_id);
+        sess_close(s);
+        s = NULL;
+    }
+    if (s == NULL && c && c->type == PROXY_TYPE_SOCKS5) s = sess_new(port, v6, c, pid, flow_id, app);
     if (s == NULL) return;
-    if (!known && n > h) pid_stats_add_bytes(s->pid, (uint64_t)(n - h), 0);
     s->seen = GetTickCount64();
     UDP_ASSOC sh, *a = &s->a;
     if (a->udp == INVALID_SOCKET)
@@ -306,7 +326,12 @@ static void from_app(BOOL v6, UINT16 port, UINT8 *buf, int n)
         a = &sh;
         memcpy(s->last, buf, h);
     }
-    sendto(a->udp, (char *)buf, n, 0, (struct sockaddr *)&a->relay, sizeof(a->relay));
+    int sent = sendto(a->udp, (char *)buf, n, 0, (struct sockaddr *)&a->relay, sizeof(a->relay));
+    if (sent == n && n > h)
+    {
+        udp_flow_acct(s->port, s->v6, s->flow_id, (UINT32)(n - h), 0);
+        pid_stats_add_bytes(s->pid, (uint64_t)(n - h), 0);
+    }
 }
 
 // A datagram from the proxy for this app socket: passed on with its header, which names the real sender.
@@ -315,33 +340,57 @@ static void to_app(UDP_SESSION *s, UINT8 *buf, int n)
     int h = hdr_len(s->v6);
     if (n < h || buf[2] != 0 || buf[3] != (s->v6 ? SOCKS5_ATYP_IPV6 : SOCKS5_ATYP_IPV4)) return;   // fragment, name, other family
     s->seen = GetTickCount64();
-    if (!udp_flow_get(s->port, s->v6, 0, (UINT32)(n - h), NULL, NULL, NULL) && n > h)
-        pid_stats_add_bytes(s->pid, 0, (uint64_t)(n - h));
+    int sent;
     if (s->v6)
     {
         struct sockaddr_in6 t = {0};
         t.sin6_family = AF_INET6; memcpy(&t.sin6_addr, s->app_ip, 16); t.sin6_port = htons(s->port);
-        sendto(udp_relay_socket6, (char *)buf, n, 0, (struct sockaddr *)&t, sizeof(t));
+        sent = sendto(udp_relay_socket6, (char *)buf, n, 0, (struct sockaddr *)&t, sizeof(t));
     }
     else
     {
         struct sockaddr_in t = {0};
         t.sin_family = AF_INET; memcpy(&t.sin_addr, s->app_ip, 4); t.sin_port = htons(s->port);
-        sendto(udp_relay_socket, (char *)buf, n, 0, (struct sockaddr *)&t, sizeof(t));
+        sent = sendto(udp_relay_socket, (char *)buf, n, 0, (struct sockaddr *)&t, sizeof(t));
+    }
+    if (sent == n && n > h)
+    {
+        udp_flow_acct(s->port, s->v6, s->flow_id, 0, (UINT32)(n - h));
+        pid_stats_add_bytes(s->pid, 0, (uint64_t)(n - h));
     }
 }
 
-// A reply on a shared association: it belongs to the socket that sent to that address last.
+// A reply on a shared association: belongs to the socket that sent to that address last.
+// If two active riders from DIFFERENT processes both match the same remote endpoint, drop the
+// ambiguous reply rather than misdelivering or misattributing cross-process traffic.
 static void shared_to_app(UINT32 cfg, UINT8 *buf, int n)
 {
     if (n < 4 || (buf[3] != SOCKS5_ATYP_IPV4 && buf[3] != SOCKS5_ATYP_IPV6)) return;
     int h = hdr_len(buf[3] == SOCKS5_ATYP_IPV6);
     if (n < h) return;
     UDP_SESSION *best = NULL;
+    BOOL cross_pid_ambiguous = FALSE;
     for (UDP_SESSION *s = g_riders; s; s = s->rnext)
+    {
         if (s->cfg == cfg && s->last[3] == buf[3] &&
-            memcmp(s->last + 4, buf + 4, h - 4) == 0 && (!best || s->seen > best->seen))
-            best = s;
+            memcmp(s->last + 4, buf + 4, h - 4) == 0)
+        {
+            if (best && best->pid != s->pid)
+                cross_pid_ambiguous = TRUE;
+            if (!best || s->seen > best->seen)
+                best = s;
+        }
+    }
+    if (cross_pid_ambiguous)
+    {
+        ULONGLONG now = GetTickCount64();
+        if (g_udp_ambig_log_tick == 0 || now - g_udp_ambig_log_tick >= 5000)
+        {
+            g_udp_ambig_log_tick = now;
+            log_message("[UDP] Dropping ambiguous shared-association reply on proxy %u matching multiple PIDs", (unsigned)cfg);
+        }
+        return;
+    }
     if (best) to_app(best, buf, n);
 }
 
@@ -401,7 +450,7 @@ static void housekeep(void)
         {
             nx = s->next;
             PROXY_CONFIG *c = find_proxy_config(s->cfg);
-            if (!c || c->gen != s->gen || now - s->seen > UDP_SESSION_IDLE_MS) sess_close(s);
+            if (!c || c->gen != s->gen || (now > s->seen && now - s->seen > g_udp_session_idle_ms)) sess_close(s);
         }
 }
 
