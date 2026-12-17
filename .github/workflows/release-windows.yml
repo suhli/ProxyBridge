@@ -1,67 +1,212 @@
 name: Release ProxyBridge Windows
 
 on:
-  # manual only, so creating a release no longer triggers every OS build. create
-  # the release, then run just the workflow for the OS you want against its tag.
+  push:
+    tags:
+      - 'v*.*.*'
+      - 'v*.*.*-*'
+      - 'v*.*.*_*'
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Existing release tag to build and attach the installer to (e.g. v4.1.0)'
-        required: true
+        description: 'Release tag (e.g. v4.4.0-ui-enhance or v4.4.0-clash-bundled; leave empty to use v<version><tag_suffix>)'
+        required: false
         type: string
+        default: ''
+      tag_suffix:
+        description: 'Tag suffix used when tag is empty (e.g. -ui-enhance, -clash-bundled)'
+        required: false
+        type: string
+        default: '-ui-enhance'
+      prerelease:
+        description: 'Mark GitHub Release as pre-release'
+        required: false
+        type: boolean
+        default: false
+      draft:
+        description: 'Create GitHub Release as draft'
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: write
+  actions: read
+
+concurrency:
+  group: '${{ github.workflow }} - ${{ github.ref }}'
+  cancel-in-progress: false
 
 jobs:
   build-and-release:
-    runs-on: self-hosted
+    runs-on: windows-latest
     permissions:
       contents: write
       actions: read
-    if: github.actor == 'Anof-cyber'
 
     steps:
     - name: Checkout code
       uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
-      with:
-        ref: ${{ inputs.tag }}
 
-    - name: Verify WinDivert installation
+    - name: Resolve release metadata
+      id: meta
+      shell: pwsh
+      env:
+        EVENT_NAME: ${{ github.event_name }}
+        REF_NAME: ${{ github.ref_name }}
+        INPUT_TAG: ${{ inputs.tag }}
+        INPUT_TAG_SUFFIX: ${{ inputs.tag_suffix }}
+        INPUT_PRERELEASE: ${{ inputs.prerelease }}
+        INPUT_DRAFT: ${{ inputs.draft }}
       run: |
-        if (Test-Path "C:\WinDivert-2.2.2-A") {
-          Write-Host "WinDivert found at C:\WinDivert-2.2.2-A"
+        $ErrorActionPreference = 'Stop'
+        $PSNativeCommandUseErrorActionPreference = $true
+
+        if ($env:EVENT_NAME -eq 'push') {
+          $tag = $env:REF_NAME.Trim()
+          $isPrerelease = if ($tag -match '(^|[-._])(alpha|beta|rc)([-.0-9_]|$)') { 'true' } else { 'false' }
+          $isDraft = 'false'
         } else {
-          Write-Error "WinDivert not found. Please install WinDivert 2.2.2-A at C:\WinDivert-2.2.2-A"
+          $tag = $env:INPUT_TAG.Trim()
+          if (-not $tag) {
+            $resH = Get-Content -LiteralPath 'Windows/gui/res/resource.h' -Raw
+            $verMatch = [regex]::Match($resH, 'PB_VER_STR\s+"([^"]+)"')
+            if (-not $verMatch.Success) {
+              throw 'Could not parse PB_VER_STR from Windows/gui/res/resource.h'
+            }
+            $suffix = $env:INPUT_TAG_SUFFIX.Trim()
+            if ($suffix -and -not ($suffix.StartsWith('-') -or $suffix.StartsWith('_'))) {
+              $suffix = "-$suffix"
+            }
+            $tag = "v$($verMatch.Groups[1].Value)$suffix"
+          }
+          $isPrerelease = if ($env:INPUT_PRERELEASE -eq 'true') { 'true' } else { 'false' }
+          $isDraft = if ($env:INPUT_DRAFT -eq 'true') { 'true' } else { 'false' }
+        }
+
+        if ($tag -match '[/\\:*?"<>|\s]') {
+          throw "Release tag '$tag' contains invalid filename or whitespace characters."
+        }
+        git check-ref-format "refs/tags/$tag" | Out-Null
+
+        "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+        "prerelease=$isPrerelease" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+        "draft=$isDraft" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+        Write-Host "Resolved release tag: $tag (prerelease=$isPrerelease, draft=$isDraft)"
+
+    - name: Install NSIS
+      run: |
+        choco install nsis -y
+      shell: pwsh
+
+    - name: Install NSIS EnVar plugin
+      run: |
+        $nsisPluginDir = "C:\Program Files (x86)\NSIS\Plugins\x86-unicode"
+        $url = "https://nsis.sourceforge.io/mediawiki/images/7/7f/EnVar_plugin.zip"
+        $expectedHash = "E9AA92DE351345ED82795251D838F1AE9041BA35AF9D381A5780C7843B01F56A"
+        Invoke-WebRequest -Uri $url -OutFile "EnVar.zip" -UseBasicParsing
+        $actualHash = (Get-FileHash "EnVar.zip" -Algorithm SHA256).Hash
+        if ($actualHash -ne $expectedHash) {
+          Write-Error "EnVar.zip SHA256 mismatch! Expected: $expectedHash  Got: $actualHash"
           exit 1
         }
+        Expand-Archive -Path "EnVar.zip" -DestinationPath "EnVar"
+        Copy-Item "EnVar\Plugins\x86-unicode\EnVar.dll" -Destination $nsisPluginDir -Force
       shell: pwsh
 
-    - name: Build and sign project
-      run: .\compile.ps1
-      working-directory: Windows
-      shell: pwsh
-
-    - name: List built files
+    - name: Download WinDivert
       run: |
-        Write-Host "`nBuild artifacts:"
-        Get-ChildItem Windows/output -Recurse | ForEach-Object {
-          $size = [math]::Round($_.Length/1MB, 2)
-          Write-Host "  $($_.Name) - $size MB"
+        $url = "https://github.com/basil00/WinDivert/releases/download/v2.2.2/WinDivert-2.2.2-A.zip"
+        $expectedHash = "63CB41763BB4B20F600B6DE04E991A9C2BE73279E317D4D82F237B150C5F3F15"
+        Invoke-WebRequest -Uri $url -OutFile "WinDivert.zip" -UseBasicParsing
+        $actualHash = (Get-FileHash "WinDivert.zip" -Algorithm SHA256).Hash
+        if ($actualHash -ne $expectedHash) {
+          Write-Error "WinDivert.zip SHA256 mismatch! Expected: $expectedHash  Got: $actualHash"
+          exit 1
         }
+        Expand-Archive -Path "WinDivert.zip" -DestinationPath "C:\"
       shell: pwsh
 
-    - name: Upload installer to release
+    - name: Run unit and GUI tests
       run: |
-        gh release upload "$env:TAG" (Get-ChildItem Windows/output/ProxyBridge-Setup-*.exe) --clobber
+        cd Windows
+        .\tests\run_tests.ps1
+      shell: pwsh
+
+    - name: Build project
+      run: |
+        cd Windows
+        .\compile.ps1 -NoSign
+      shell: pwsh
+
+    - name: Publish GitHub Release
       shell: pwsh
       env:
         GH_TOKEN: ${{ github.token }}
-        TAG: ${{ inputs.tag }}
+        RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+        IS_PRERELEASE: ${{ steps.meta.outputs.prerelease }}
+        IS_DRAFT: ${{ steps.meta.outputs.draft }}
+      run: |
+        $ErrorActionPreference = 'Stop'
+        $PSNativeCommandUseErrorActionPreference = $true
+
+        $tag = $env:RELEASE_TAG
+        $releaseDir = Join-Path $PWD 'Windows/release-assets'
+        if (Test-Path -LiteralPath $releaseDir) { Remove-Item -LiteralPath $releaseDir -Recurse -Force }
+        New-Item -ItemType Directory -Force -Path $releaseDir | Out-Null
+
+        $assets = @()
+
+        $installers = @(Get-ChildItem -LiteralPath 'Windows/output' -Filter 'ProxyBridge-Setup-*.exe' -File -ErrorAction SilentlyContinue)
+        if ($installers.Count -ge 1) {
+          $installerDest = Join-Path $releaseDir "ProxyBridge-Setup-${tag}-x64.exe"
+          Copy-Item -LiteralPath $installers[0].FullName -Destination $installerDest -Force
+          $assets += $installerDest
+        }
+
+        $portableStage = Join-Path $releaseDir 'portable-stage'
+        New-Item -ItemType Directory -Force -Path $portableStage | Out-Null
+        Get-ChildItem -LiteralPath 'Windows/output' -File | Where-Object { $_.Name -notlike 'ProxyBridge-Setup-*.exe' } | Copy-Item -Destination $portableStage -Force
+        if (Test-Path -LiteralPath 'LICENSE') {
+          Copy-Item -LiteralPath 'LICENSE' -Destination $portableStage -Force
+        }
+        $portableZip = Join-Path $releaseDir "ProxyBridge-${tag}-x64-portable.zip"
+        Compress-Archive -Path "$portableStage/*" -DestinationPath $portableZip -Force
+        $assets += $portableZip
+
+        $checksumPath = Join-Path $releaseDir 'SHA256SUMS.txt'
+        $checksumLines = foreach ($asset in $assets) {
+          $hash = (Get-FileHash -LiteralPath $asset -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $(Split-Path -Leaf $asset)"
+        }
+        $checksumLines | Set-Content -LiteralPath $checksumPath -Encoding utf8NoBOM
+        $assets += $checksumPath
+
+        $PSNativeCommandUseErrorActionPreference = $false
+        gh release view $tag --json tagName *> $null
+        $releaseExists = ($LASTEXITCODE -eq 0)
+        $PSNativeCommandUseErrorActionPreference = $true
+
+        if ($releaseExists) {
+          gh release upload $tag @assets --clobber
+        } else {
+          $createArgs = @('release', 'create', $tag) + $assets + @(
+            '--target', $env:GITHUB_SHA,
+            '--title', $tag,
+            '--generate-notes'
+          )
+          if ($env:IS_PRERELEASE -eq 'true') {
+            $createArgs += '--prerelease'
+          }
+          if ($env:IS_DRAFT -eq 'true') {
+            $createArgs += '--draft'
+          }
+          gh @createArgs
+        }
 
     - name: Upload build artifacts
       uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
       with:
-        name: ProxyBridge-Release-${{ inputs.tag }}
+        name: ProxyBridge-Release-${{ steps.meta.outputs.tag }}
         path: Windows/output/
         retention-days: 90
