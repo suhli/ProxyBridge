@@ -13,6 +13,11 @@
 typedef enum { PB_PROXY_HTTP = 0, PB_PROXY_SOCKS5 = 1, PB_PROXY_CHAIN = 2 } PBProxyType;   // chain: the host is the hop engine ids, "3,1,2"
 typedef enum { PB_ACTION_PROXY = 0, PB_ACTION_DIRECT = 1, PB_ACTION_BLOCK = 2 } PBRuleAction;
 typedef enum { PB_PROTO_TCP = 0, PB_PROTO_UDP = 1, PB_PROTO_BOTH = 2 } PBRuleProtocol;
+#define PB_STATE_STOPPED     0
+#define PB_STATE_STARTING    1
+#define PB_STATE_RUNNING     2
+#define PB_STATE_STOPPING    3
+#define PB_STATE_STOP_FAILED 4
 
 // one live connection (must match PB_FLOW in ../../src/ProxyBridge.h)
 typedef struct {
@@ -60,6 +65,7 @@ typedef UINT32 (*PFN_GetFlows)(PBFlow*, UINT32);
 typedef BOOL   (*PFN_GetPidStats)(PidStatsSnapshot*);
 typedef BOOL   (*PFN_Start)(void);
 typedef BOOL   (*PFN_Stop)(void);
+typedef int    (*PFN_GetEngineState)(void);
 
 // resolved API table
 typedef struct {
@@ -86,6 +92,7 @@ typedef struct {
     PFN_GetPidStats               GetPidStats;
     PFN_Start                     Start;
     PFN_Stop                      Stop;
+    PFN_GetEngineState            GetEngineState;
 } PBApi;
 
 // Loads ProxyBridgeCore.dll (from the exe's directory) and resolves every export.
@@ -134,6 +141,7 @@ static BOOL PB_LoadDirect(PBApi* api)
     api->GetPidStats = (PFN_GetPidStats)(void*)GetProcAddress(api->dll, "ProxyBridge_GetPidStats");
     PB_BIND(Start,                    "Start");
     PB_BIND(Stop,                     "Stop");
+    api->GetEngineState = (PFN_GetEngineState)(void*)GetProcAddress(api->dll, "ProxyBridge_GetEngineState");
     #undef PB_BIND
 
     return TRUE;

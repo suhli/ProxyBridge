@@ -1555,7 +1555,15 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         DestroyWindow(hwnd);
         return 0;
     case WM_DESTROY:
-        if (g_api.Stop) g_api.Stop();
+        if (g_api.Stop)
+        {
+            for (int attempt = 0; attempt < 3; attempt++)
+            {
+                if (attempt > 0) Sleep(200);
+                if (g_api.Stop()) break;
+                if (!g_api.GetEngineState || g_api.GetEngineState() == PB_STATE_STOPPED) break;
+            }
+        }
         TrayRemove();
         KillTimer(hwnd, TIMER_STATS);
         FloatingCapsule_Shutdown();

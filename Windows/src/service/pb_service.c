@@ -106,7 +106,98 @@ static DWORD WINAPI TestThread(LPVOID arg)
     return 0;
 }
 
-static volatile LONG g_client_started = 0;
+typedef enum {
+    SVC_ENG_UNLOADED    = 0,  // DLL not loaded (no handle, no live workers)
+    SVC_ENG_IDLE        = 1,  // DLL loaded, Start() never called or confirmed STOPPED
+    SVC_ENG_RUNNING     = 2,  // Start() succeeded
+    SVC_ENG_STOP_FAILED = 3   // Stop() or partial-Start rollback left core workers unconfirmed
+} SvcEngineState;
+
+static volatile LONG g_svc_engine_state = SVC_ENG_UNLOADED;
+static BOOL          g_engine_loaded    = FALSE;
+static DWORD         g_svc_stop_retry_ms = 250;
+static BOOL        (*g_svc_load_fn)(PBApi *api)   = PB_LoadDirect;
+static void        (*g_svc_unload_fn)(PBApi *api) = PB_UnloadDirect;
+
+static BOOL ServiceCoreIsStopped(void)
+{
+    if (g_api.GetEngineState != NULL)
+        return g_api.GetEngineState() == PB_STATE_STOPPED;
+    LONG st = InterlockedCompareExchange(&g_svc_engine_state, 0, 0);
+    return st == SVC_ENG_UNLOADED || st == SVC_ENG_IDLE;
+}
+
+static BOOL ServiceTryStopAndUnload(int max_attempts)
+{
+    if (!g_engine_loaded)
+    {
+        InterlockedExchange(&g_svc_engine_state, SVC_ENG_UNLOADED);
+        return TRUE;
+    }
+
+    // Wait briefly for any in-flight TestProxyConfigEx thread to exit DLL code.
+    for (int w = 0; w < 20 && InterlockedCompareExchange(&g_test_busy, 0, 0) != 0; w++)
+        Sleep(100);
+
+    LONG st = InterlockedCompareExchange(&g_svc_engine_state, 0, 0);
+    BOOL needs_stop = (st == SVC_ENG_RUNNING || st == SVC_ENG_STOP_FAILED) || !ServiceCoreIsStopped();
+
+    if (needs_stop && g_api.Stop != NULL)
+    {
+        for (int attempt = 0; attempt < max_attempts; attempt++)
+        {
+            if (attempt > 0 && g_svc_stop_retry_ms > 0)
+                Sleep(g_svc_stop_retry_ms);
+            BOOL ok = g_api.Stop();
+            if (g_api.GetEngineState != NULL)
+            {
+                if (g_api.GetEngineState() == PB_STATE_STOPPED) { needs_stop = FALSE; break; }
+            }
+            else if (ok)
+            {
+                needs_stop = FALSE;
+                break;
+            }
+        }
+    }
+
+    if (g_api.SetLogCallback) g_api.SetLogCallback(NULL);
+    if (g_api.SetConnectionCallback) g_api.SetConnectionCallback(NULL);
+
+    BOOL test_still_busy = (InterlockedCompareExchange(&g_test_busy, 0, 0) != 0);
+    BOOL core_stopped = (g_api.GetEngineState != NULL) ? (g_api.GetEngineState() == PB_STATE_STOPPED) : !needs_stop;
+    if (!needs_stop && core_stopped && !test_still_busy)
+    {
+        g_svc_unload_fn(&g_api);
+        g_engine_loaded = FALSE;
+        InterlockedExchange(&g_svc_engine_state, SVC_ENG_UNLOADED);
+        return TRUE;
+    }
+
+    // Unsafe to unload: retain g_api (DLL handle + Stop/GetEngineState pointers) for future recovery retries.
+    // NEVER ZeroMemory(&g_api) or FreeLibrary while core workers may still be executing DLL code.
+    InterlockedExchange(&g_svc_engine_state, SVC_ENG_STOP_FAILED);
+    return FALSE;
+}
+
+static BOOL ServiceAcquireEngine(void)
+{
+    if (g_engine_loaded)
+    {
+        // A prior client left the engine in STOP_FAILED. Attempt cleanup & unload before loading a fresh instance.
+        if (!ServiceTryStopAndUnload(2))
+        {
+            // Still not stopped: keep the existing loaded DLL/API intact so this client can retry Stop(),
+            // and refuse Start() until core reaches PB_STATE_STOPPED.
+            return TRUE;
+        }
+    }
+    if (!g_svc_load_fn(&g_api))
+        return FALSE;
+    g_engine_loaded = TRUE;
+    InterlockedExchange(&g_svc_engine_state, SVC_ENG_IDLE);
+    return TRUE;
+}
 
 // request dispatch. Returns FALSE if the request was malformed.
 static BOOL Dispatch(const BYTE *req, DWORD reqLen, PbW *resp)
@@ -211,14 +302,49 @@ static BOOL Dispatch(const BYTE *req, DWORD reqLen, PbW *resp)
         }
         return resp->ok;
     }
-    case PBOP_START:
+    case PBOP_START: {
+        LONG st = InterlockedCompareExchange(&g_svc_engine_state, 0, 0);
+        if (st == SVC_ENG_STOP_FAILED ||
+            (g_api.GetEngineState != NULL && g_api.GetEngineState() != PB_STATE_STOPPED && st != SVC_ENG_RUNNING))
+        {
+            ret = 0;
+            break;
+        }
         ret = g_api.Start();
-        if (ret) InterlockedExchange(&g_client_started, 1);
-        break;
-    case PBOP_STOP:
+        if (ret)
+        {
+            InterlockedExchange(&g_svc_engine_state, SVC_ENG_RUNNING);
+        }
+        else if (g_api.GetEngineState != NULL)
+        {
+            int core_st = g_api.GetEngineState();
+            InterlockedExchange(&g_svc_engine_state,
+                                (core_st == PB_STATE_STOPPED) ? SVC_ENG_IDLE : SVC_ENG_STOP_FAILED);
+        }
+        else
+        {
+            // Older DLL without GetEngineState: conservatively assume partial-Start rollback may need Stop()
+            // if Start() failed; if Stop() returns FALSE here, stay IDLE unless already STOP_FAILED.
+            InterlockedExchange(&g_svc_engine_state, SVC_ENG_IDLE);
+        }
+        break; }
+    case PBOP_STOP: {
         ret = g_api.Stop();
-        if (ret) InterlockedExchange(&g_client_started, 0);
-        break;
+        if (g_api.GetEngineState != NULL)
+        {
+            int core_st = g_api.GetEngineState();
+            InterlockedExchange(&g_svc_engine_state,
+                                (core_st == PB_STATE_STOPPED) ? SVC_ENG_IDLE : SVC_ENG_STOP_FAILED);
+        }
+        else if (ret)
+        {
+            InterlockedExchange(&g_svc_engine_state, SVC_ENG_IDLE);
+        }
+        else if (InterlockedCompareExchange(&g_svc_engine_state, 0, 0) == SVC_ENG_RUNNING)
+        {
+            InterlockedExchange(&g_svc_engine_state, SVC_ENG_STOP_FAILED);
+        }
+        break; }
     default: return FALSE;
     }
     PbW_U32(resp, ret);
@@ -295,10 +421,10 @@ static void ServeClient(void)
 {
     BYTE req[PB_MSG_MAX], rsp[PB_MSG_MAX];
 
-    // fresh engine for every client
-    if (!PB_LoadDirect(&g_api)) return;
-    g_api.SetLogCallback(OnLog);
-    g_api.SetConnectionCallback(OnConn);
+    // fresh engine for every client (or retain existing loaded DLL for recovery if prior Stop() failed)
+    if (!ServiceAcquireEngine()) return;
+    if (g_api.SetLogCallback) g_api.SetLogCallback(OnLog);
+    if (g_api.SetConnectionCallback) g_api.SetConnectionCallback(OnConn);
     InterlockedExchange(&g_evt_live, 1);
 
     for (;;)
@@ -311,40 +437,10 @@ static void ServeClient(void)
         if (!WriteFile(g_ctl, rsp, w.len, &wr, NULL)) break;
     }
 
-    // client gone: stop capture and unload the engine only after Stop confirms all workers exited.
+    // client gone: stop capture and unload the engine only after confirming all workers exited.
     // Never FreeLibrary while worker threads may still be executing code inside ProxyBridgeCore.dll.
     InterlockedExchange(&g_evt_live, 0);
-    BOOL safe_to_unload = TRUE;
-    if (g_api.Stop)
-    {
-        if (InterlockedCompareExchange(&g_client_started, 0, 0) != 0)
-        {
-            BOOL stopped = FALSE;
-            for (int attempt = 0; attempt < 4 && !stopped; attempt++)
-            {
-                if (attempt > 0) Sleep(250);
-                if (g_api.Stop()) stopped = TRUE;
-            }
-            if (stopped)
-                InterlockedExchange(&g_client_started, 0);
-            else
-                safe_to_unload = FALSE;
-        }
-        else
-        {
-            g_api.Stop();
-        }
-    }
-    if (g_api.SetLogCallback) g_api.SetLogCallback(NULL);
-    if (g_api.SetConnectionCallback) g_api.SetConnectionCallback(NULL);
-    if (safe_to_unload)
-    {
-        PB_UnloadDirect(&g_api);
-    }
-    else
-    {
-        ZeroMemory(&g_api, sizeof(g_api));
-    }
+    ServiceTryStopAndUnload(4);
 }
 
 static DWORD WINAPI WorkerMain(LPVOID arg)

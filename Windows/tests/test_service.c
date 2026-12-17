@@ -16,6 +16,57 @@ static struct { UINT32 id; char proc[128], hosts[128], ports[64], domains[128]; 
                 PBRuleProtocol proto; PBRuleAction act; UINT32 cfg; BOOL localhost; int adds, edits; } R;
 static UINT32 g_enabled, g_disabled, g_deleted, g_moveId, g_movePos, g_posQuery, g_delProxy;
 static int g_trafficArg = -1, g_enableArg = -1, g_logAllArg = -1, g_cleared = 0, g_started = 0, g_stopped = 0;
+static int g_mock_core_state = PB_STATE_STOPPED;
+static int g_mock_start_ret = 1;
+static int g_mock_start_fail_state = PB_STATE_STOPPED;
+static int g_mock_stop_fail_budget = 0;
+static int g_mock_load_calls = 0, g_mock_unload_calls = 0;
+static int g_mock_log_cb_clears = 0, g_mock_conn_cb_clears = 0;
+
+static void SSetLogCb(PBLogCallback cb) { if (!cb) g_mock_log_cb_clears++; }
+static void SSetConnCb(PBConnectionCallback cb) { if (!cb) g_mock_conn_cb_clears++; }
+static int  SGetEngineState(void) { return g_mock_core_state; }
+static BOOL SStartDyn(void)
+{
+    g_started++;
+    if (g_mock_start_ret)
+    {
+        g_mock_core_state = PB_STATE_RUNNING;
+        return TRUE;
+    }
+    g_mock_core_state = g_mock_start_fail_state;
+    return FALSE;
+}
+static BOOL SStopDyn(void)
+{
+    g_stopped++;
+    if (g_mock_core_state == PB_STATE_STOPPED) return FALSE;
+    if (g_mock_stop_fail_budget > 0)
+    {
+        g_mock_stop_fail_budget--;
+        g_mock_core_state = PB_STATE_STOP_FAILED;
+        return FALSE;
+    }
+    g_mock_core_state = PB_STATE_STOPPED;
+    return TRUE;
+}
+static BOOL SMockLoad(PBApi *api)
+{
+    g_mock_load_calls++;
+    ZeroMemory(api, sizeof(*api));
+    api->dll = (HMODULE)(ULONG_PTR)0x12345678u;
+    api->SetLogCallback = SSetLogCb;
+    api->SetConnectionCallback = SSetConnCb;
+    api->Start = SStartDyn;
+    api->Stop = SStopDyn;
+    api->GetEngineState = SGetEngineState;
+    return TRUE;
+}
+static void SMockUnload(PBApi *api)
+{
+    g_mock_unload_calls++;
+    ZeroMemory(api, sizeof(*api));
+}
 
 static void cp(char* d, size_t n, const char* s) { if (s) strncpy_s(d, n, s, _TRUNCATE); else d[0] = 0; }   /* long fuzz strings are cut, not fatal */
 static UINT32 SAddProxy(PBProxyType t, const char* ip, unsigned short port, const char* u, const char* p, BOOL sd) { P.type = t; cp(P.ip, 64, ip); P.port = port; cp(P.user, 64, u); cp(P.pass, 64, p); P.userNull = !u; P.passNull = !p; P.sd = sd; P.calls++; return 41; }
@@ -203,6 +254,83 @@ int main(void)
           if (h2 != INVALID_HANDLE_VALUE) CloseHandle(h2);
           CloseHandle(h1);
       } }
+
+    /* ================= safe DLL unload & STOP_FAILED recovery ================= */
+    {
+        g_svc_load_fn = SMockLoad;
+        g_svc_unload_fn = SMockUnload;
+        g_svc_stop_retry_ms = 0;   /* deterministic instant retries */
+        g_engine_loaded = FALSE;
+        InterlockedExchange(&g_svc_engine_state, SVC_ENG_UNLOADED);
+        g_mock_load_calls = g_mock_unload_calls = 0;
+        g_started = g_stopped = 0;
+
+        /* 1. Client connects, never starts, disconnects -> clean unload without calling Stop */
+        g_mock_core_state = PB_STATE_STOPPED;
+        CHECK(ServiceAcquireEngine() == TRUE);
+        CHECK(g_mock_load_calls == 1 && g_engine_loaded == TRUE && g_svc_engine_state == SVC_ENG_IDLE);
+        CHECK(ServiceTryStopAndUnload(4) == TRUE);
+        CHECK(g_mock_unload_calls == 1 && g_stopped == 0 && !g_engine_loaded && g_svc_engine_state == SVC_ENG_UNLOADED);
+
+        /* 2. Start() fails with partial-init rollback timeout -> core left in PB_STATE_STOP_FAILED.
+              Client disconnects -> Service MUST NOT unload DLL and MUST NOT ZeroMemory(&g_api)! */
+        g_mock_core_state = PB_STATE_STOPPED;
+        g_mock_start_ret = 0;
+        g_mock_start_fail_state = PB_STATE_STOP_FAILED;
+        g_mock_stop_fail_budget = 100;   /* Stop keeps failing */
+        CHECK(ServiceAcquireEngine() == TRUE);
+        CHECK(g_mock_load_calls == 2);
+        begin(PBOP_START);
+        CHECK(run(&ret) && ret == 0 && g_svc_engine_state == SVC_ENG_STOP_FAILED);
+        CHECK(ServiceTryStopAndUnload(4) == FALSE);
+        CHECK(g_mock_unload_calls == 1);                   /* NEVER FreeLibrary while STOP_FAILED! */
+        CHECK(g_engine_loaded == TRUE);
+        CHECK(g_api.dll == (HMODULE)(ULONG_PTR)0x12345678u && g_api.Stop == SStopDyn && g_api.GetEngineState == SGetEngineState);
+        CHECK(g_svc_engine_state == SVC_ENG_STOP_FAILED);
+
+        /* 3. New client connects while old engine is STILL in STOP_FAILED:
+              - Must NOT load another copy of DLL
+              - PBOP_START must be refused without calling core Start()
+              - Once core becomes stoppable, PBOP_STOP recovers to IDLE and PBOP_START succeeds */
+        int starts_before = g_started;
+        CHECK(ServiceAcquireEngine() == TRUE);
+        CHECK(g_mock_load_calls == 2 && g_mock_unload_calls == 1 && g_svc_engine_state == SVC_ENG_STOP_FAILED);
+        begin(PBOP_START);
+        CHECK(run(&ret) && ret == 0 && g_started == starts_before);
+        /* Core unblocks: PBOP_STOP recovers */
+        g_mock_stop_fail_budget = 0;
+        begin(PBOP_STOP);
+        CHECK(run(&ret) && ret == 1 && g_svc_engine_state == SVC_ENG_IDLE && g_mock_core_state == PB_STATE_STOPPED);
+        g_mock_start_ret = 1;
+        begin(PBOP_START);
+        CHECK(run(&ret) && ret == 1 && g_svc_engine_state == SVC_ENG_RUNNING && g_mock_core_state == PB_STATE_RUNNING);
+
+        /* 4. Client disconnects while running; Stop fails twice then succeeds on 3rd attempt -> unloads cleanly */
+        g_mock_stop_fail_budget = 2;
+        CHECK(ServiceTryStopAndUnload(4) == TRUE);
+        CHECK(g_mock_unload_calls == 2 && !g_engine_loaded && g_svc_engine_state == SVC_ENG_UNLOADED);
+
+        /* 5. Prior client left STOP_FAILED; next client connects after workers finish exiting ->
+              ServiceAcquireEngine() automatically stops, unloads old DLL, and loads a fresh DLL! */
+        g_mock_core_state = PB_STATE_STOPPED;
+        g_mock_start_ret = 1;
+        CHECK(ServiceAcquireEngine() == TRUE);
+        CHECK(g_mock_load_calls == 3);
+        begin(PBOP_START);
+        CHECK(run(&ret) && ret == 1 && g_svc_engine_state == SVC_ENG_RUNNING);
+        g_mock_stop_fail_budget = 4;   /* fail all 4 attempts on disconnect */
+        CHECK(ServiceTryStopAndUnload(4) == FALSE);
+        CHECK(g_mock_unload_calls == 2 && g_engine_loaded && g_svc_engine_state == SVC_ENG_STOP_FAILED);
+        /* Now stop budget is exhausted (0): next client connect recovers and reloads fresh DLL */
+        CHECK(ServiceAcquireEngine() == TRUE);
+        CHECK(g_mock_unload_calls == 3 && g_mock_load_calls == 4 && g_svc_engine_state == SVC_ENG_IDLE);
+        CHECK(ServiceTryStopAndUnload(4) == TRUE);
+        CHECK(g_mock_unload_calls == 4 && !g_engine_loaded && g_svc_engine_state == SVC_ENG_UNLOADED);
+
+        g_svc_load_fn = PB_LoadDirect;
+        g_svc_unload_fn = PB_UnloadDirect;
+        g_svc_stop_retry_ms = 250;
+    }
 
     return pbtest_done("test_service");
 }

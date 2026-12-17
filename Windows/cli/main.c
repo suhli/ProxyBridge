@@ -36,6 +36,7 @@ typedef void (*pfnSetConnectionCallback)(void (*cb)(const char*, DWORD,
 typedef void (*pfnSetTrafficLogging)(int enable);
 typedef int  (*pfnStart)(void);
 typedef int  (*pfnStop)(void);
+typedef int  (*pfnGetEngineState)(void);
 
 static pfnAddProxyConfig        g_AddProxyConfig = NULL;
 static pfnAddRule               g_AddRule        = NULL;
@@ -45,7 +46,9 @@ static pfnSetConnectionCallback g_SetConn        = NULL;
 static pfnSetTrafficLogging     g_SetTraffic     = NULL;
 static pfnStart                 g_Start          = NULL;
 static pfnStop                  g_Stop           = NULL;
+static pfnGetEngineState        g_GetEngineState = NULL;
 static HMODULE                  g_hDll           = NULL;
+static HANDLE                   g_shutdown_evt   = NULL;
 
 // Profile structures
 typedef struct {
@@ -674,11 +677,48 @@ static bool load_dll(void)
     LOAD_FN(pfnSetTrafficLogging,     g_SetTraffic,     "ProxyBridge_SetTrafficLoggingEnabled");
     LOAD_FN(pfnStart,                 g_Start,          "ProxyBridge_Start");
     LOAD_FN(pfnStop,                  g_Stop,           "ProxyBridge_Stop");
+    g_GetEngineState = (pfnGetEngineState)(void*)GetProcAddress(g_hDll, "ProxyBridge_GetEngineState");
 
     return true;
 }
 
 #undef LOAD_FN
+
+// Safely stop the engine (if running or stuck in STOP_FAILED) and only FreeLibrary once
+// all core worker threads are confirmed exited. Never unload while workers may still run.
+static bool cli_safe_stop_and_unload(bool was_started)
+{
+    if (!g_hDll) return true;
+    if (g_SetLog) g_SetLog(NULL);
+    if (g_SetConn) g_SetConn(NULL);
+
+    bool needs_stop = was_started || (g_GetEngineState != NULL && g_GetEngineState() != 0);
+    bool stopped = !needs_stop;
+    if (needs_stop && g_Stop)
+    {
+        for (int attempt = 0; attempt < 4 && !stopped; attempt++)
+        {
+            if (attempt > 0) Sleep(250);
+            int ok = g_Stop();
+            if (g_GetEngineState != NULL)
+                stopped = (g_GetEngineState() == 0);
+            else if (ok)
+                stopped = true;
+        }
+    }
+    if (g_GetEngineState != NULL && g_GetEngineState() != 0)
+        stopped = false;
+
+    if (stopped)
+    {
+        FreeLibrary(g_hDll);
+        g_hDll = NULL;
+        return true;
+    }
+
+    fprintf(stderr, "WARNING: ProxyBridge workers did not stop cleanly; skipping DLL unload before exit.\n");
+    return false;
+}
 
 // ── Ctrl+C / close handler ────────────────────────────────────────────────────
 static BOOL WINAPI ctrl_handler(DWORD ev)
@@ -686,10 +726,9 @@ static BOOL WINAPI ctrl_handler(DWORD ev)
     if (ev == CTRL_C_EVENT || ev == CTRL_BREAK_EVENT || ev == CTRL_CLOSE_EVENT)
     {
         if (InterlockedExchange(&g_running, 0))
-        {
             printf("\nStopping ProxyBridge...\n");
-            if (g_Stop) g_Stop();
-        }
+        if (ev == CTRL_CLOSE_EVENT && g_shutdown_evt != NULL)
+            WaitForSingleObject(g_shutdown_evt, 4500);
         return TRUE;
     }
     return FALSE;
@@ -1129,8 +1168,7 @@ int main(int argc, char* argv[])
             if (c->type == 2) fprintf(stderr, "  [%d] ERROR: Failed to add a proxy chain (it needs 2 to 6 proxies of this profile)\n", i + 1);
             else fprintf(stderr, "  [%d] ERROR: Failed to add %s %s:%d\n",
                     i + 1, c->type ? "SOCKS5" : "HTTP", c->host, c->port);
-            if (g_Stop) g_Stop();
-            FreeLibrary(g_hDll);
+            cli_safe_stop_and_unload(false);
             return 1;
         }
         if (c->type == 2) printf("  [%d] CHAIN  %d proxies  (id=%u)\n", i + 1, c->chain_n, did);
@@ -1198,10 +1236,11 @@ int main(int argc, char* argv[])
     {
         fprintf(stderr, "ERROR: Failed to start.\n");
         fprintf(stderr, "Ensure WinDivert64.sys is present in the same directory.\n");
-        FreeLibrary(g_hDll);
+        cli_safe_stop_and_unload(false);
         return 1;
     }
 
+    g_shutdown_evt = CreateEventW(NULL, TRUE, FALSE, NULL);
     SetConsoleCtrlHandler(ctrl_handler, TRUE);
     InterlockedExchange(&g_running, 1);
     printf("ProxyBridge is running. Press Ctrl+C to stop.\n\n");
@@ -1209,8 +1248,9 @@ int main(int argc, char* argv[])
     while (InterlockedCompareExchange(&g_running, 0, 0) != 0)
         Sleep(200);
 
+    bool clean_stop = cli_safe_stop_and_unload(true);
     outq_stop();
-    printf("ProxyBridge stopped.\n\n");
-    FreeLibrary(g_hDll);
-    return 0;
+    printf(clean_stop ? "ProxyBridge stopped.\n\n" : "ProxyBridge exited with unstopped workers.\n\n");
+    if (g_shutdown_evt != NULL) { SetEvent(g_shutdown_evt); CloseHandle(g_shutdown_evt); g_shutdown_evt = NULL; }
+    return clean_stop ? 0 : 1;
 }
