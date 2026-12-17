@@ -97,13 +97,13 @@ int main(void)
       CHECK(get_connection_full_x(60001, TRUE, &xd, &xp, &cfg, &pid, &rule, 300));
       UINT8 dd6[16]; CHECK(get_connection_full_v6_x(60003, TRUE, dd6, &xp, &cfg, &pid, &rule, 77) && pid == 3333);
       UINT32 c6 = 0, r6 = 0; DWORD p6 = 0; UINT64 fid6 = 0; UINT8 app6[16];                    /* proxy -> app on IPv6 */
-      CHECK(udp_flow_get(60003, TRUE, 0, 5000, &c6, &p6, &r6, &fid6, app6) && c6 == 6 && p6 == 3333 && r6 == 33 && fid6 > 0 && memcmp(app6, s6, 16) == 0);
+      CHECK(udp_flow_get(60003, TRUE, 0, 5000, &c6, &p6, &r6, NULL, &fid6, app6) && c6 == 6 && p6 == 3333 && r6 == 33 && fid6 > 0 && memcmp(app6, s6, 16) == 0);
       UINT8 app4[16] = {0};                                                                    /* the relay's lookup: proxy, owner, rule, flow_id, app address */
       UINT32 r4 = 0; UINT64 fid4 = 0;
-      CHECK(udp_flow_get(60001, FALSE, 0, 0, &cfg, &pid, &r4, &fid4, app4) && cfg == 5 && pid == 1111 && r4 == 31 && fid4 > 0 && memcmp(app4, &lanA, 4) == 0);
+      CHECK(udp_flow_get(60001, FALSE, 0, 0, &cfg, &pid, &r4, NULL, &fid4, app4) && cfg == 5 && pid == 1111 && r4 == 31 && fid4 > 0 && memcmp(app4, &lanA, 4) == 0);
       CHECK(!udp_flow_acct(60001, FALSE, fid4 + 999, 0, 1234));                                /* mismatched flow_id must NOT pollute bytes */
-      CHECK(!udp_flow_get(60002, FALSE, 0, 0, NULL, NULL, NULL, NULL, NULL));                  /* a TCP flow on that port is not a UDP flow */
-      CHECK(!udp_flow_get(60001, TRUE, 0, 0, NULL, NULL, NULL, NULL, NULL));                   /* nor is the IPv4 flow an IPv6 one */
+      CHECK(!udp_flow_get(60002, FALSE, 0, 0, NULL, NULL, NULL, NULL, NULL, NULL));                  /* a TCP flow on that port is not a UDP flow */
+      CHECK(!udp_flow_get(60001, TRUE, 0, 0, NULL, NULL, NULL, NULL, NULL, NULL));                   /* nor is the IPv4 flow an IPv6 one */
       CHECK(udp_flows_snapshot(f, PB_FLOWS_MAX) == 2);
       for (int i = 0; i < 2; i++)
       {

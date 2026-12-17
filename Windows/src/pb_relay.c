@@ -1,55 +1,279 @@
 #include "pb_internal.h"
 
-typedef struct {
-    volatile LONG64 sent, received, established, failed, connect_ms, active;
+typedef struct __declspec(align(8)) {
+    volatile LONG64 sent;
+    volatile LONG64 received;
+    volatile LONG64 established;
+    volatile LONG64 failed;
+    volatile LONG64 connect_ms;
+    volatile LONG64 active;            // live TCP connections + live UDP sessions (real lifecycle)
+    volatile LONG64 udp_active;        // internal diagnostic: live UDP sessions subset
+    volatile LONG64 udp_send_failed;   // internal diagnostic: UDP datagram sendto() errors (separate from failed)
+    volatile LONG   gen;               // incremented when a retired rule ID is freshly reused
+    volatile LONG   present;           // 1 = in active application ruleset, 0 = absent
+    volatile LONG   retired;           // 1 = previously present and removed (will reset on next reuse)
 } APPLICATION_COUNTERS;
 
 static APPLICATION_COUNTERS application_stats[PB_APPLICATION_RULE_MAX_ID + 1];
+static SRWLOCK              g_app_stats_lock = SRWLOCK_INIT;
+static UINT32               g_present_ids[PB_APPLICATION_RULE_MAX_ID + 1];
+static UINT32               g_present_count = 0;
+static volatile LONG64      g_stats_mismatch_log_tick = 0;
 
 static BOOL application_tracks(UINT32 id)
 {
     return g_application_mode && id && id <= PB_APPLICATION_RULE_MAX_ID;
 }
 
+static void interlocked_dec_clamp0(volatile LONG64 *v)
+{
+    for (;;)
+    {
+        LONG64 cur = InterlockedCompareExchange64(v, 0, 0);
+        if (cur <= 0) return;
+        if (InterlockedCompareExchange64(v, cur - 1, cur) == cur) return;
+    }
+}
+
+static BOOL app_gen_matches(const APPLICATION_COUNTERS *c, UINT32 id, LONG gen)
+{
+    if (gen == 0 || c->gen == gen) return TRUE;
+    ULONGLONG now = GetTickCount64();
+    LONG64 prev = InterlockedCompareExchange64(&g_stats_mismatch_log_tick, 0, 0);
+    if ((ULONGLONG)prev == 0 || (now >= (ULONGLONG)prev && now - (ULONGLONG)prev >= 5000))
+    {
+        if (InterlockedCompareExchange64(&g_stats_mismatch_log_tick, (LONG64)now, prev) == prev)
+            log_message("[STATS] Ignoring stale update for rule %u (gen %ld != active %ld)",
+                        (unsigned)id, (long)gen, (long)c->gen);
+    }
+    return FALSE;
+}
+
+LONG application_rule_gen(UINT32 id)
+{
+    if (!application_tracks(id)) return 0;
+    AcquireSRWLockShared(&g_app_stats_lock);
+    LONG gen = application_stats[id].gen;
+    ReleaseSRWLockShared(&g_app_stats_lock);
+    return gen;
+}
+
+void application_stats_on_rules_replaced(const PB_APPLICATION_RULE *rules, UINT32 count)
+{
+    AcquireSRWLockExclusive(&g_app_stats_lock);
+
+    // 1. Mark all previously active rule IDs as pending check (present == 2).
+    for (UINT32 i = 0; i < g_present_count; i++)
+        application_stats[g_present_ids[i]].present = 2;
+
+    // 2. Process incoming rule IDs:
+    //    - already active (present == 2): preserve cumulative counters & generation (normal rule edit)
+    //    - previously retired (present == 0 && retired == 1): reset counters & bump generation (rule ID reuse)
+    //    - brand new (present == 0 && retired == 0): initialize generation if needed
+    for (UINT32 i = 0; i < count; i++)
+    {
+        UINT32 id = rules[i].id;
+        if (id == 0 || id > PB_APPLICATION_RULE_MAX_ID) continue;
+        APPLICATION_COUNTERS *c = &application_stats[id];
+        if (c->present == 1) continue;   // duplicate ID in the same batch
+        if (c->present == 2)
+        {
+            c->present = 1;
+            c->retired = 0;
+        }
+        else
+        {
+            if (c->retired)
+            {
+                c->sent = 0;
+                c->received = 0;
+                c->established = 0;
+                c->failed = 0;
+                c->connect_ms = 0;
+                c->active = 0;
+                c->udp_active = 0;
+                c->udp_send_failed = 0;
+                c->gen = (c->gen >= 0x7FFFFFFE) ? 1 : (c->gen + 1);
+                c->retired = 0;
+                log_message("[STATS] Recycled retired rule ID %u -> gen %ld (counters reset)",
+                            (unsigned)id, (long)c->gen);
+            }
+            else if (c->gen == 0)
+            {
+                c->gen = 1;
+            }
+            c->present = 1;
+        }
+    }
+
+    // 3. Any previously present ID not seen in the new ruleset becomes retired (stats stay readable until reused).
+    for (UINT32 i = 0; i < g_present_count; i++)
+    {
+        UINT32 id = g_present_ids[i];
+        if (application_stats[id].present == 2)
+        {
+            application_stats[id].present = 0;
+            application_stats[id].retired = 1;
+        }
+    }
+
+    // 4. Rebuild deduplicated active ID list.
+    g_present_count = 0;
+    for (UINT32 i = 0; i < count; i++)
+    {
+        UINT32 id = rules[i].id;
+        if (id == 0 || id > PB_APPLICATION_RULE_MAX_ID) continue;
+        if (application_stats[id].present == 1)
+        {
+            application_stats[id].present = 3;
+            g_present_ids[g_present_count++] = id;
+        }
+    }
+    for (UINT32 i = 0; i < g_present_count; i++)
+        application_stats[g_present_ids[i]].present = 1;
+
+    ReleaseSRWLockExclusive(&g_app_stats_lock);
+}
+
+void application_bytes_gen(UINT32 id, LONG gen, BOOL upload, UINT32 size)
+{
+    if (!application_tracks(id) || size == 0) return;
+    AcquireSRWLockShared(&g_app_stats_lock);
+    APPLICATION_COUNTERS *c = &application_stats[id];
+    if (app_gen_matches(c, id, gen))
+        InterlockedExchangeAdd64(upload ? &c->sent : &c->received, (LONG64)size);
+    ReleaseSRWLockShared(&g_app_stats_lock);
+}
+
 void application_bytes(UINT32 id, BOOL upload, UINT32 size)
 {
-    if (application_tracks(id))
-        InterlockedExchangeAdd64(upload ? &application_stats[id].sent : &application_stats[id].received, size);
+    application_bytes_gen(id, 0, upload, size);
+}
+
+void application_connected_gen(UINT32 id, LONG gen, UINT64 elapsed_ms)
+{
+    if (!application_tracks(id)) return;
+    AcquireSRWLockShared(&g_app_stats_lock);
+    APPLICATION_COUNTERS *c = &application_stats[id];
+    if (app_gen_matches(c, id, gen))
+    {
+        InterlockedExchangeAdd64(&c->connect_ms, (LONG64)elapsed_ms);
+        InterlockedIncrement64(&c->established);
+        InterlockedIncrement64(&c->active);
+    }
+    ReleaseSRWLockShared(&g_app_stats_lock);
 }
 
 void application_connected(UINT32 id, UINT64 elapsed_ms)
 {
+    application_connected_gen(id, 0, elapsed_ms);
+}
+
+void application_failed_gen(UINT32 id, LONG gen)
+{
     if (!application_tracks(id)) return;
-    InterlockedExchangeAdd64(&application_stats[id].connect_ms, (LONG64)elapsed_ms);
-    InterlockedIncrement64(&application_stats[id].established);
-    InterlockedIncrement64(&application_stats[id].active);
+    AcquireSRWLockShared(&g_app_stats_lock);
+    APPLICATION_COUNTERS *c = &application_stats[id];
+    if (app_gen_matches(c, id, gen))
+        InterlockedIncrement64(&c->failed);
+    ReleaseSRWLockShared(&g_app_stats_lock);
 }
 
 void application_failed(UINT32 id)
 {
-    if (application_tracks(id)) InterlockedIncrement64(&application_stats[id].failed);
+    application_failed_gen(id, 0);
+}
+
+void application_closed_gen(UINT32 id, LONG gen)
+{
+    if (!application_tracks(id)) return;
+    AcquireSRWLockShared(&g_app_stats_lock);
+    APPLICATION_COUNTERS *c = &application_stats[id];
+    if (app_gen_matches(c, id, gen))
+        interlocked_dec_clamp0(&c->active);
+    ReleaseSRWLockShared(&g_app_stats_lock);
 }
 
 void application_closed(UINT32 id)
 {
-    if (application_tracks(id)) InterlockedDecrement64(&application_stats[id].active);
+    application_closed_gen(id, 0);
+}
+
+void application_udp_session_open(UINT32 id, LONG gen, UINT64 elapsed_ms)
+{
+    if (!application_tracks(id)) return;
+    AcquireSRWLockShared(&g_app_stats_lock);
+    APPLICATION_COUNTERS *c = &application_stats[id];
+    if (app_gen_matches(c, id, gen))
+    {
+        if (elapsed_ms) InterlockedExchangeAdd64(&c->connect_ms, (LONG64)elapsed_ms);
+        InterlockedIncrement64(&c->established);
+        InterlockedIncrement64(&c->active);
+        InterlockedIncrement64(&c->udp_active);
+    }
+    ReleaseSRWLockShared(&g_app_stats_lock);
+}
+
+void application_udp_session_close(UINT32 id, LONG gen)
+{
+    if (!application_tracks(id)) return;
+    AcquireSRWLockShared(&g_app_stats_lock);
+    APPLICATION_COUNTERS *c = &application_stats[id];
+    if (app_gen_matches(c, id, gen))
+    {
+        interlocked_dec_clamp0(&c->udp_active);
+        interlocked_dec_clamp0(&c->active);
+    }
+    ReleaseSRWLockShared(&g_app_stats_lock);
+}
+
+void application_udp_send_failed(UINT32 id, LONG gen)
+{
+    if (!application_tracks(id)) return;
+    AcquireSRWLockShared(&g_app_stats_lock);
+    APPLICATION_COUNTERS *c = &application_stats[id];
+    if (app_gen_matches(c, id, gen))
+        InterlockedIncrement64(&c->udp_send_failed);
+    ReleaseSRWLockShared(&g_app_stats_lock);
+}
+
+UINT64 application_udp_send_failed_count(UINT32 id)
+{
+    if (!application_tracks(id)) return 0;
+    AcquireSRWLockShared(&g_app_stats_lock);
+    UINT64 v = (UINT64)InterlockedCompareExchange64(&application_stats[id].udp_send_failed, 0, 0);
+    ReleaseSRWLockShared(&g_app_stats_lock);
+    return v;
+}
+
+UINT64 application_udp_active_count(UINT32 id)
+{
+    if (!application_tracks(id)) return 0;
+    AcquireSRWLockShared(&g_app_stats_lock);
+    LONG64 v = InterlockedCompareExchange64(&application_stats[id].udp_active, 0, 0);
+    ReleaseSRWLockShared(&g_app_stats_lock);
+    return v > 0 ? (UINT64)v : 0;
 }
 
 PROXYBRIDGE_API BOOL ProxyBridge_GetApplicationStats(const UINT32 *ids, PB_APPLICATION_STATS *out, UINT32 count)
 {
     if (count && (ids == NULL || out == NULL)) return FALSE;
     for (UINT32 i = 0; i < count; i++)
-    {
         if (!application_tracks(ids[i])) return FALSE;
+
+    AcquireSRWLockShared(&g_app_stats_lock);
+    for (UINT32 i = 0; i < count; i++)
+    {
         APPLICATION_COUNTERS *c = &application_stats[ids[i]];
+        LONG64 active = InterlockedCompareExchange64(&c->active, 0, 0);
         out[i].sent = (UINT64)InterlockedCompareExchange64(&c->sent, 0, 0);
         out[i].received = (UINT64)InterlockedCompareExchange64(&c->received, 0, 0);
         out[i].established = (UINT64)InterlockedCompareExchange64(&c->established, 0, 0);
         out[i].failed = (UINT64)InterlockedCompareExchange64(&c->failed, 0, 0);
         out[i].connect_ms = (UINT64)InterlockedCompareExchange64(&c->connect_ms, 0, 0);
-        out[i].active = (UINT64)InterlockedCompareExchange64(&c->active, 0, 0);
+        out[i].active = active > 0 ? (UINT64)active : 0;
     }
-    if (count && running) application_udp_active(ids, out, count);
+    ReleaseSRWLockShared(&g_app_stats_lock);
     return TRUE;
 }
 
@@ -178,6 +402,7 @@ DWORD WINAPI local_proxy_server(LPVOID arg)
                     if (get_connection_full_x(client_port, FALSE, &conn_config->orig_dest_ip, &conn_config->orig_dest_port, &conn_config->proxy_config_id, &conn_config->pid, &conn_config->rule_id, 0) &&
                         relay_peer_ok_v4(client_addr.sin_addr.s_addr, conn_config->orig_dest_ip))
                     {
+                        conn_config->rule_gen = conntrack_get_rule_gen(client_port, FALSE, FALSE);
                         InterlockedIncrement(&g_handler_threads);
                         HANDLE conn_thread = CreateThread(NULL, 1, connection_handler, (LPVOID)conn_config, 0, NULL);
                         if (conn_thread != NULL) { CloseHandle(conn_thread); }
@@ -207,6 +432,7 @@ DWORD WINAPI local_proxy_server(LPVOID arg)
                     if (get_connection_full_v6_x(client_port, FALSE, conn_config->orig_dest_ip6, &conn_config->orig_dest_port, &conn_config->proxy_config_id, &conn_config->pid, &conn_config->rule_id, 0) &&
                         relay_peer_ok_v6(&client_addr6.sin6_addr, conn_config->orig_dest_ip6))
                     {
+                        conn_config->rule_gen = conntrack_get_rule_gen(client_port, FALSE, TRUE);
                         InterlockedIncrement(&g_handler_threads);
                         HANDLE conn_thread = CreateThread(NULL, 1, connection_handler, (LPVOID)conn_config, 0, NULL);
                         if (conn_thread != NULL) { CloseHandle(conn_thread); }
@@ -246,8 +472,9 @@ static DWORD WINAPI connection_handler_impl(LPVOID arg);
 DWORD WINAPI connection_handler(LPVOID arg)
 {
     UINT32 id = ((CONNECTION_CONFIG *)arg)->rule_id;
+    LONG gen = ((CONNECTION_CONFIG *)arg)->rule_gen;
     DWORD r = connection_handler_impl(arg);
-    if (r != 0) application_failed(id);
+    if (r != 0) application_failed_gen(id, gen);
     InterlockedDecrement(&g_handler_threads);
     return r;
 }
@@ -264,7 +491,7 @@ static DWORD WINAPI connection_handler_impl(LPVOID arg)
     if (is_ipv6) memcpy(dest_ip6, config->orig_dest_ip6, 16);
     FLOW_META meta;
     ZeroMemory(&meta, sizeof(meta));
-    meta.pid = config->pid; meta.proxy_id = proxy_config_id; meta.rule_id = config->rule_id; meta.port = dest_port; meta.v6 = is_ipv6;
+    meta.pid = config->pid; meta.proxy_id = proxy_config_id; meta.rule_id = config->rule_id; meta.rule_gen = config->rule_gen; meta.port = dest_port; meta.v6 = is_ipv6;
     if (is_ipv6) memcpy(meta.dest, dest_ip6, 16); else memcpy(meta.dest, &dest_ip, 4);
     SOCKET socks_sock;
     struct sockaddr_in socks_addr;
@@ -394,7 +621,7 @@ static DWORD WINAPI connection_handler_impl(LPVOID arg)
     WSAIoctl(socks_sock, SIO_KEEPALIVE_VALS, &keepalive_settings, sizeof(keepalive_settings), NULL, 0, &bytes_returned, NULL, NULL);
     WSAIoctl(client_sock, SIO_KEEPALIVE_VALS, &keepalive_settings, sizeof(keepalive_settings), NULL, 0, &bytes_returned, NULL, NULL);
 
-    application_connected(meta.rule_id, GetTickCount64() - connect_start);
+    application_connected_gen(meta.rule_id, meta.rule_gen, GetTickCount64() - connect_start);
     // Preferred path: hand both sockets to the IOCP pool (no per-connection threads).
     if (relay_start(client_sock, socks_sock, &meta))
         return 0;
@@ -406,17 +633,18 @@ static DWORD WINAPI connection_handler_impl(LPVOID arg)
         log_message("Memory allocation failed for transfer_config");
         closesocket(client_sock);
         closesocket(socks_sock);
-        application_closed(meta.rule_id);
+        application_closed_gen(meta.rule_id, meta.rule_gen);
         return 0;
     }
 
     transfer_config->from_socket = client_sock;
     transfer_config->to_socket = socks_sock;
     transfer_config->rule_id = meta.rule_id;
+    transfer_config->rule_gen = meta.rule_gen;
 
     // both transfer in current thread
     transfer_handler((LPVOID)transfer_config);
-    application_closed(meta.rule_id);
+    application_closed_gen(meta.rule_id, meta.rule_gen);
 
     // Sockets already closed in transfer_handler!
 
@@ -447,7 +675,7 @@ DWORD WINAPI one_way_relay(LPVOID arg)
         {
             if (send_all(to, buf, len) == SOCKET_ERROR)
                 break;
-            application_bytes(pair->rule_id, upload, (UINT32)len);
+            application_bytes_gen(pair->rule_id, pair->rule_gen, upload, (UINT32)len);
         }
         free(buf);
     }
@@ -479,6 +707,7 @@ DWORD WINAPI transfer_handler(LPVOID arg)
     SOCKET sock_client = config->from_socket;
     SOCKET sock_proxy  = config->to_socket;
     UINT32 rule_id = config->rule_id;
+    LONG rule_gen = config->rule_gen;
     free(config);
 
     RELAY_PAIR *pair = (RELAY_PAIR *)malloc(sizeof(RELAY_PAIR));
@@ -492,6 +721,7 @@ DWORD WINAPI transfer_handler(LPVOID arg)
     pair->sock_proxy  = sock_proxy;
     pair->refs        = 2;
     pair->rule_id     = rule_id;
+    pair->rule_gen    = rule_gen;
 
     // Upload: client 鈫?proxy  (dedicated thread - may block on slow proxy send)
     ONE_WAY_CONFIG *up = (ONE_WAY_CONFIG *)malloc(sizeof(ONE_WAY_CONFIG));
@@ -631,7 +861,7 @@ static void relay_release(RELAY_CONN *rc)
     closesocket(rc->s[1]);
     relay_buf_put(rc->dir[0].buf);
     relay_buf_put(rc->dir[1].buf);
-    application_closed(rc->meta.rule_id);
+    application_closed_gen(rc->meta.rule_id, rc->meta.rule_gen);
     free(rc);
     InterlockedDecrement(&g_active_relays);
 }
@@ -703,7 +933,7 @@ static DWORD WINAPI relay_worker(LPVOID arg)
         default:                                       // RS_SEND
             if (n == 0) { relay_dir_end(d); continue; }
             InterlockedExchangeAdd64(&d->bytes, (LONG64)n);
-            application_bytes(d->rc->meta.rule_id, d == &d->rc->dir[0], n);
+            application_bytes_gen(d->rc->meta.rule_id, d->rc->meta.rule_gen, d == &d->rc->dir[0], n);
             d->off += n;
             if (d->off < d->len) posted = relay_post_send(d);
             else if (d->len < RELAY_BUF_SIZE / 4) posted = relay_post_wait(d);   // lightly used: drop the buffer

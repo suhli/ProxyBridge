@@ -12,6 +12,7 @@ static UINT64 next_flow_id(void)
 
 void add_connection(UINT16 src_port, BOOL is_udp, UINT32 src_ip, UINT32 dest_ip, UINT16 dest_port, UINT32 proxy_config_id, DWORD pid, UINT32 rule_id)
 {
+    LONG rgen = application_rule_gen(rule_id);
     AcquireSRWLockExclusive(&lock);
 
     int hash = src_port % CONNECTION_HASH_SIZE;
@@ -24,6 +25,7 @@ void add_connection(UINT16 src_port, BOOL is_udp, UINT32 src_ip, UINT32 dest_ip,
             existing->is_ipv6 = FALSE;
             existing->pid = pid;
             existing->rule_id = rule_id;
+            existing->rule_gen = rgen;
             existing->src_ip = src_ip;
             existing->orig_dest_ip = dest_ip;
             existing->orig_dest_port = dest_port;
@@ -51,6 +53,7 @@ void add_connection(UINT16 src_port, BOOL is_udp, UINT32 src_ip, UINT32 dest_ip,
     conn->is_udp = is_udp;
     conn->pid = pid;
     conn->rule_id = rule_id;
+    conn->rule_gen = rgen;
     conn->src_ip = src_ip;
     conn->orig_dest_ip = dest_ip;
     conn->orig_dest_port = dest_port;
@@ -68,6 +71,7 @@ void add_connection(UINT16 src_port, BOOL is_udp, UINT32 src_ip, UINT32 dest_ip,
 
 void add_connection_v6(UINT16 src_port, BOOL is_udp, const UINT8 src_ip6[16], const UINT8 dest_ip6[16], UINT16 dest_port, UINT32 proxy_config_id, DWORD pid, UINT32 rule_id)
 {
+    LONG rgen = application_rule_gen(rule_id);
     AcquireSRWLockExclusive(&lock);
 
     int hash = src_port % CONNECTION_HASH_SIZE;
@@ -78,6 +82,7 @@ void add_connection_v6(UINT16 src_port, BOOL is_udp, const UINT8 src_ip6[16], co
             existing->is_ipv6 = TRUE;
             existing->pid = pid;
             existing->rule_id = rule_id;
+            existing->rule_gen = rgen;
             memcpy(existing->src_ip6, src_ip6, 16);
             memcpy(existing->orig_dest_ip6, dest_ip6, 16);
             existing->orig_dest_port = dest_port;
@@ -105,6 +110,7 @@ void add_connection_v6(UINT16 src_port, BOOL is_udp, const UINT8 src_ip6[16], co
     conn->is_udp = is_udp;
     conn->pid = pid;
     conn->rule_id = rule_id;
+    conn->rule_gen = rgen;
     conn->src_ip = 0;
     conn->orig_dest_ip = 0;
     conn->is_ipv6 = TRUE;
@@ -150,7 +156,7 @@ BOOL get_connection_full_v6_x(UINT16 src_port, BOOL is_udp, UINT8 dest_ip6[16], 
     return found;
 }
 
-BOOL udp_flow_get(UINT16 port, BOOL is_ipv6, UINT32 up, UINT32 down, UINT32 *proxy_config_id, DWORD *pid, UINT32 *rule_id, UINT64 *flow_id, UINT8 app_ip[16])
+BOOL udp_flow_get(UINT16 port, BOOL is_ipv6, UINT32 up, UINT32 down, UINT32 *proxy_config_id, DWORD *pid, UINT32 *rule_id, LONG *rule_gen, UINT64 *flow_id, UINT8 app_ip[16])
 {
     BOOL found = FALSE;
     AcquireSRWLockShared(&lock);
@@ -160,6 +166,7 @@ BOOL udp_flow_get(UINT16 port, BOOL is_ipv6, UINT32 up, UINT32 down, UINT32 *pro
         if (proxy_config_id != NULL) *proxy_config_id = c->proxy_config_id;
         if (pid != NULL) *pid = c->pid;
         if (rule_id != NULL) *rule_id = c->rule_id;
+        if (rule_gen != NULL) *rule_gen = c->rule_gen;
         if (flow_id != NULL) *flow_id = c->flow_id;
         if (app_ip != NULL) { if (is_ipv6) memcpy(app_ip, c->src_ip6, 16); else memcpy(app_ip, &c->src_ip, 4); }
         if (up) InterlockedExchangeAdd64(&c->up_bytes, (LONG64)up);
@@ -188,6 +195,22 @@ BOOL udp_flow_acct(UINT16 port, BOOL is_ipv6, UINT64 flow_id, UINT32 up, UINT32 
     }
     ReleaseSRWLockShared(&lock);
     return found;
+}
+
+LONG conntrack_get_rule_gen(UINT16 src_port, BOOL is_udp, BOOL is_ipv6)
+{
+    LONG rgen = 0;
+    AcquireSRWLockShared(&lock);
+    for (CONNECTION_INFO *c = connection_hash_table[src_port % CONNECTION_HASH_SIZE]; c != NULL; c = c->next)
+    {
+        if (c->src_port == src_port && c->is_udp == is_udp && !c->is_ipv6 == !is_ipv6)
+        {
+            rgen = c->rule_gen;
+            break;
+        }
+    }
+    ReleaseSRWLockShared(&lock);
+    return rgen;
 }
 
 // ---- UDP flow validation + direct-decision cache (see pb_internal.h) ----
@@ -445,26 +468,6 @@ UINT32 udp_flows_snapshot(PB_FLOW *out, UINT32 max)
     }
     ReleaseSRWLockShared(&lock);
     return n;
-}
-
-void application_udp_active(const UINT32 *ids, PB_APPLICATION_STATS *out, UINT32 count)
-{
-    ULONGLONG now = GetTickCount64();
-    AcquireSRWLockShared(&lock);
-    for (int i = 0; i < CONNECTION_HASH_SIZE; i++)
-    {
-        for (CONNECTION_INFO *c = connection_hash_table[i]; c != NULL; c = c->next)
-        {
-            if (!c->is_udp || !c->is_tracked || now - c->last_activity > UDP_FLOW_LIVE_MS) continue;
-            for (UINT32 j = 0; j < count; j++)
-            {
-                if (ids[j] != c->rule_id) continue;
-                out[j].active++;
-                break;
-            }
-        }
-    }
-    ReleaseSRWLockShared(&lock);
 }
 
 void cleanup_stale_connections(void)

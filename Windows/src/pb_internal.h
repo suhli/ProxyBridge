@@ -111,6 +111,7 @@ typedef struct CONNECTION_INFO {
     UINT8  fin_flags;                  // TCP: 1 = app sent FIN, 2 = relay sent FIN (entry dropped when both seen)
     DWORD  pid;                        // owning process (shown in the live connections view)
     UINT32 rule_id;                    // rule that matched (live connections view)
+    LONG   rule_gen;                   // application rule generation at capture time (prevents retired-rule crosstalk)
     LONG   policy_gen;                 // g_policy_gen when this entry was recorded (stale UDP flows re-evaluate on policy change)
     UINT64 flow_id;                    // monotonic identity bumped on every add/overwrite (prevents stale port-reuse attribution)
     volatile LONG64 up_bytes;          // UDP: payload bytes app -> proxy
@@ -126,12 +127,14 @@ typedef struct {
     UINT8  orig_dest_ip6[16];
     DWORD  pid;
     UINT32 rule_id;
+    LONG   rule_gen;
 } CONNECTION_CONFIG;
 
 typedef struct {
     SOCKET from_socket;
     SOCKET to_socket;
     UINT32 rule_id;
+    LONG   rule_gen;
 } TRANSFER_CONFIG;
 
 // Two-thread bidirectional relay: each direction runs in its own thread so
@@ -141,6 +144,7 @@ typedef struct {
     SOCKET sock_proxy;    // proxy-side socket
     volatile LONG refs;   // ref-count; last thread out closes both sockets
     UINT32 rule_id;
+    LONG   rule_gen;
 } RELAY_PAIR;
 
 typedef struct {
@@ -206,11 +210,21 @@ extern volatile BOOL g_has_domain_rules;
 extern volatile BOOL g_application_mode;
 extern volatile LONG g_policy_gen;
 void policy_bump_generation(void);
-void application_bytes(UINT32 id, BOOL upload, UINT32 size);
-void application_connected(UINT32 id, UINT64 elapsed_ms);
-void application_failed(UINT32 id);
-void application_closed(UINT32 id);
-void application_udp_active(const UINT32 *ids, PB_APPLICATION_STATS *out, UINT32 count);
+LONG   application_rule_gen(UINT32 id);
+void   application_stats_on_rules_replaced(const PB_APPLICATION_RULE *rules, UINT32 count);
+void   application_bytes(UINT32 id, BOOL upload, UINT32 size);
+void   application_bytes_gen(UINT32 id, LONG gen, BOOL upload, UINT32 size);
+void   application_connected(UINT32 id, UINT64 elapsed_ms);
+void   application_connected_gen(UINT32 id, LONG gen, UINT64 elapsed_ms);
+void   application_failed(UINT32 id);
+void   application_failed_gen(UINT32 id, LONG gen);
+void   application_closed(UINT32 id);
+void   application_closed_gen(UINT32 id, LONG gen);
+void   application_udp_session_open(UINT32 id, LONG gen, UINT64 elapsed_ms);
+void   application_udp_session_close(UINT32 id, LONG gen);
+void   application_udp_send_failed(UINT32 id, LONG gen);
+UINT64 application_udp_send_failed_count(UINT32 id);
+UINT64 application_udp_active_count(UINT32 id);
 extern volatile BOOL g_log_every_connection;   // TRUE: the Connections log is not de-duplicated (every new TCP connection, every new UDP flow)
 extern volatile BOOL g_proxy_enabled;   // FALSE = paused: new connections are neither proxied nor blocked (existing ones carry on)
 extern SOCKET udp_relay_socket;
@@ -376,9 +390,10 @@ void add_connection_v6(UINT16 src_port, BOOL is_udp, const UINT8 src_ip6[16], co
 BOOL get_connection_full_v6(UINT16 src_port, BOOL is_udp, UINT8 dest_ip6[16], UINT16 *dest_port, UINT32 *proxy_config_id);
 // The UDP relay's view of a proxied UDP flow (by local port and family): its proxy, owner, rule id, flow_id and the app's own address
 // (any out pointer may be NULL). Adds optional payload bytes sent / received and keeps the flow alive.
-BOOL udp_flow_get(UINT16 port, BOOL is_ipv6, UINT32 up, UINT32 down, UINT32 *proxy_config_id, DWORD *pid, UINT32 *rule_id, UINT64 *flow_id, UINT8 app_ip[16]);
+BOOL udp_flow_get(UINT16 port, BOOL is_ipv6, UINT32 up, UINT32 down, UINT32 *proxy_config_id, DWORD *pid, UINT32 *rule_id, LONG *rule_gen, UINT64 *flow_id, UINT8 app_ip[16]);
 // Credits payload bytes to a tracked UDP flow only if its flow_id still matches (prevents late replies polluting a reused port).
 BOOL udp_flow_acct(UINT16 port, BOOL is_ipv6, UINT64 flow_id, UINT32 up, UINT32 down);
+LONG conntrack_get_rule_gen(UINT16 src_port, BOOL is_udp, BOOL is_ipv6);
 // UDP flow validation for the app->relay redirect. A UDP "connection" is keyed by source port
 // only, so it must be re-checked on every datagram: (a) if the destination changed (a socket
 // that moves to another server, e.g. a voice call migrating) the entry is retargeted, and
@@ -441,7 +456,7 @@ DWORD WINAPI transfer_handler(LPVOID arg);
 BOOL relay_pool_start(void);                       // IOCP relay pool (pb_relay.c)
 BOOL relay_pool_stop(void);
 // What the live connections view shows about a relayed TCP connection (copied into the relay record).
-typedef struct { DWORD pid; UINT32 proxy_id; UINT32 rule_id; UINT16 port; BOOL v6; UINT8 dest[16]; } FLOW_META;
+typedef struct { DWORD pid; UINT32 proxy_id; UINT32 rule_id; LONG rule_gen; UINT16 port; BOOL v6; UINT8 dest[16]; } FLOW_META;
 BOOL relay_start(SOCKET client, SOCKET proxy, const FLOW_META *meta);
 UINT32 relay_flows_snapshot(PB_FLOW *out, UINT32 max);   // live proxied TCP connections, newest first; raw fields only
 extern volatile LONG g_active_relays;

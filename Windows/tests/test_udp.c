@@ -339,6 +339,16 @@ static void test_relay_app_mode_isolation(void)
     proxy_reply(assocB, &sessB, "10.0.0.1", 5000, "rb");
     CHECK(app_got(B, "10.0.0.1", 5000, "rb", 2000) && app_silent(A));
 
+    /* Exact UDP payload bytes (excluding 10-byte SOCKS5 UDP header) & real session active count */
+    {
+        UINT32 ids[2] = { 101, 102 };
+        PB_APPLICATION_STATS st[2] = {0};
+        CHECK(ProxyBridge_GetApplicationStats(ids, st, 2));
+        CHECK(st[0].sent == 2 && st[0].received == 2 && st[0].established == 1 && st[0].active == 1 && st[0].failed == 0);
+        CHECK(st[1].sent == 2 && st[1].received == 2 && st[1].established == 1 && st[1].active == 1 && st[1].failed == 0);
+        CHECK(application_udp_active_count(101) == 1 && application_udp_active_count(102) == 1);
+    }
+
     /* 2. Pool exhaustion (g_udp_max_sessions == 2): 3rd app socket C MUST be refused (no shared fallback!) */
     SOCKET C = app_socket_rule(&pc, peer1, 5000, cfg, 103);
     app_send(C, "10.0.0.1", 5000, "c1");
@@ -366,6 +376,15 @@ static void test_relay_app_mode_isolation(void)
     proxy_reply(assocA2, &sessA2, "10.0.0.1", 5000, "ok");
     CHECK(app_got(A, "10.0.0.1", 5000, "ok", 2000) && app_silent(B));
 
+    /* After port reuse rotated rule 101 -> rule 103: rule 101 active MUST drop to 0, rule 103 active MUST be 1 */
+    {
+        UINT32 ids[2] = { 101, 103 };
+        PB_APPLICATION_STATS st[2] = {0};
+        CHECK(ProxyBridge_GetApplicationStats(ids, st, 2));
+        CHECK(st[0].active == 0 && application_udp_active_count(101) == 0);
+        CHECK(st[1].active == 1 && st[1].established == 1 && st[1].sent == 2 && st[1].received == 2);
+    }
+
     /* 4. Proxy config edit invalidates existing associations; late reply on old assocB is dropped */
     ProxyBridge_EditProxyConfig(cfg, PROXY_TYPE_SOCKS5, "127.0.0.1", ntohs(la.sin_port), "", "", FALSE);
     DWORD to = 3000; setsockopt(g_tcp[assocB], SOL_SOCKET, SO_RCVTIMEO, (char*)&to, sizeof to);
@@ -375,6 +394,14 @@ static void test_relay_app_mode_isolation(void)
 
     running = FALSE;
     CHECK(WaitForSingleObject(relay, 15000) == WAIT_OBJECT_0);
+    /* After relay stop, all UDP sessions are closed -> active MUST be 0 with no underflow */
+    {
+        UINT32 ids[3] = { 101, 102, 103 };
+        PB_APPLICATION_STATS st[3] = {0};
+        CHECK(ProxyBridge_GetApplicationStats(ids, st, 3));
+        CHECK(st[0].active == 0 && st[1].active == 0 && st[2].active == 0);
+        CHECK(application_udp_active_count(101) == 0 && application_udp_active_count(102) == 0 && application_udp_active_count(103) == 0);
+    }
     closesocket(A); closesocket(B); closesocket(C);
     WaitForSingleObject(fp, 2000);
     for (int i = 0; i < g_assoc_n; i++) { closesocket(g_tcp[i]); closesocket(g_udp[i]); }
@@ -453,6 +480,14 @@ static void test_relay_app_mode_diff_endpoints_v6_and_idle(void)
     }
     DWORD to = 1500; setsockopt(g_tcp[assocA], SOL_SOCKET, SO_RCVTIMEO, (char*)&to, sizeof to);
     CHECK(recv(g_tcp[assocA], b, 1, 0) == 0);   /* A's dedicated association closed by idle timeout */
+    /* Idle timeout MUST decrement rule 201 active to 0 while rule 202 remains active == 1 */
+    {
+        UINT32 ids[2] = { 201, 202 };
+        PB_APPLICATION_STATS st[2] = {0};
+        CHECK(ProxyBridge_GetApplicationStats(ids, st, 2));
+        CHECK(st[0].active == 0 && application_udp_active_count(201) == 0);
+        CHECK(st[1].active == 1 && application_udp_active_count(202) == 1);
+    }
     proxy_reply(assocA, &sessA, "10.1.0.1", 5001, "lateA");
     CHECK(app_silent(A) && app_silent(B));
     proxy_reply(assocB, &sessB, "10.2.0.2", 6002, "stillB");

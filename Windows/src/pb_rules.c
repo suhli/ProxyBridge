@@ -1002,6 +1002,7 @@ PROXYBRIDGE_API BOOL ProxyBridge_ReplaceApplicationRules(const PB_APPLICATION_RU
         tail = &rule->next;
     }
 
+    application_stats_on_rules_replaced(rules, count);
     AcquireSRWLockExclusive(&g_rules_lock);
     PROCESS_RULE *old = rules_list;
     rules_list = next;

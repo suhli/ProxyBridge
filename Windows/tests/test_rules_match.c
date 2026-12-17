@@ -8,6 +8,64 @@ static UINT32 ip4(const char* s) { struct in_addr a; inet_pton(AF_INET, s, &a); 
 static BOOL v6(const char* pat, const char* addr) { UINT8 a[16]; inet_pton(AF_INET6, addr, a); return match_ip_pattern_v6(pat, a); }
 static RuleAction m4(const char* proc, const char* ip, int port) { UINT32 id = 0; return match_rule(proc, ip4(ip), (UINT16)port, FALSE, &id); }
 
+static volatile LONG g_stats_stress_stop = 0;
+
+static DWORD WINAPI stats_writer_thread(LPVOID arg)
+{
+    UINT32 id = (UINT32)(uintptr_t)arg;
+    LONG gen = application_rule_gen(id);
+    for (int i = 0; i < 2000; i++)
+    {
+        application_connected_gen(id, gen, 3);
+        application_bytes_gen(id, gen, TRUE, 10);
+        application_bytes_gen(id, gen, FALSE, 20);
+        application_closed_gen(id, gen);
+        application_udp_session_open(id, gen, 2);
+        application_udp_send_failed(id, gen);
+        application_udp_session_close(id, gen);
+    }
+    return 0;
+}
+
+static DWORD WINAPI stats_reader_thread(LPVOID arg)
+{
+    (void)arg;
+    const UINT32 ids[3] = { 50, 51, 52 };
+    PB_APPLICATION_STATS st[3];
+    while (!InterlockedCompareExchange(&g_stats_stress_stop, 0, 0))
+    {
+        if (ProxyBridge_GetApplicationStats(ids, st, 3))
+        {
+            for (int i = 0; i < 3; i++)
+            {
+                /* Never underflow (no huge UINT64 wraparound) */
+                if (st[i].active > 1000000ull) InterlockedExchange(&g_stats_stress_stop, 2);
+            }
+        }
+    }
+    return 0;
+}
+
+static DWORD WINAPI stats_churn_thread(LPVOID arg)
+{
+    (void)arg;
+    const PB_APPLICATION_RULE with52[] = {
+        { 50, RULE_ACTION_PROXY, "w50.exe", "*", "*", "*", RULE_PROTOCOL_BOTH },
+        { 51, RULE_ACTION_PROXY, "w51.exe", "*", "*", "*", RULE_PROTOCOL_BOTH },
+        { 52, RULE_ACTION_PROXY, "w52.exe", "*", "*", "*", RULE_PROTOCOL_BOTH },
+    };
+    const PB_APPLICATION_RULE without52[] = {
+        { 50, RULE_ACTION_PROXY, "w50.exe", "1.1.1.1", "*", "*", RULE_PROTOCOL_BOTH },
+        { 51, RULE_ACTION_PROXY, "w51.exe", "2.2.2.2", "*", "*", RULE_PROTOCOL_BOTH },
+    };
+    for (int i = 0; i < 200 && !InterlockedCompareExchange(&g_stats_stress_stop, 0, 0); i++)
+    {
+        ProxyBridge_ReplaceApplicationRules(without52, 2);
+        ProxyBridge_ReplaceApplicationRules(with52, 3);
+    }
+    return 0;
+}
+
 int main(void)
 {
     /* ================= IPv4 patterns ================= */
@@ -248,6 +306,115 @@ int main(void)
         CHECK(ProxyBridge_DeleteProxyConfig(chain_id));
         CHECK(ProxyBridge_DeleteProxyConfig(http_id));
         CHECK(ProxyBridge_DeleteProxyConfig(socks5_id));
+
+        /* ---- P2-2: Stats semantics, rule edit vs reuse, underflow clamping, UDP send fail separation, concurrency ---- */
+        {
+            const PB_APPLICATION_RULE r1[] = {
+                { 40, RULE_ACTION_PROXY, "edit_keep.exe", "*", "*", "*", RULE_PROTOCOL_BOTH },
+                { 41, RULE_ACTION_PROXY, "retire_me.exe", "*", "*", "*", RULE_PROTOCOL_BOTH },
+            };
+            CHECK(ProxyBridge_ReplaceApplicationRules(r1, 2));
+            LONG g40 = application_rule_gen(40);
+            LONG g41 = application_rule_gen(41);
+            CHECK(g40 > 0 && g41 > 0);
+
+            application_connected_gen(40, g40, 15);
+            application_bytes_gen(40, g40, TRUE, 500);
+            application_udp_session_open(40, g40, 5);
+            application_udp_send_failed(40, g40);
+            application_udp_send_failed(40, g40);
+
+            application_connected_gen(41, g41, 20);
+            application_bytes_gen(41, g41, TRUE, 700);
+
+            /* Normal in-place edit of rule 40 (still present) MUST preserve counters & generation;
+               omitting rule 41 retires it while keeping final stats readable. */
+            const PB_APPLICATION_RULE r2[] = {
+                { 40, RULE_ACTION_PROXY, "edit_keep.exe", "8.8.8.8", "443", "*", RULE_PROTOCOL_BOTH },
+            };
+            CHECK(ProxyBridge_ReplaceApplicationRules(r2, 1));
+            CHECK(application_rule_gen(40) == g40);
+            {
+                UINT32 ids[2] = { 40, 41 };
+                PB_APPLICATION_STATS st[2] = {0};
+                CHECK(ProxyBridge_GetApplicationStats(ids, st, 2));
+                /* Rule 40: 1 TCP + 1 UDP session active == 2, failed == 0 (udp_send_failed kept separate!) */
+                CHECK(st[0].sent == 500 && st[0].established == 2 && st[0].active == 2 && st[0].failed == 0 && st[0].connect_ms == 20);
+                CHECK(application_udp_active_count(40) == 1 && application_udp_send_failed_count(40) == 2);
+                /* Rule 41 retired: stats still readable */
+                CHECK(st[1].sent == 700 && st[1].established == 1 && st[1].active == 1);
+            }
+
+            /* Reusing retired rule ID 41 resets all counters and bumps generation! */
+            const PB_APPLICATION_RULE r3[] = {
+                { 40, RULE_ACTION_PROXY, "edit_keep.exe", "*", "*", "*", RULE_PROTOCOL_BOTH },
+                { 41, RULE_ACTION_PROXY, "brand_new_41.exe", "*", "*", "*", RULE_PROTOCOL_BOTH },
+            };
+            CHECK(ProxyBridge_ReplaceApplicationRules(r3, 2));
+            LONG g41_new = application_rule_gen(41);
+            CHECK(g41_new != g41);
+
+            /* Late-closing old connection / bytes / failed carrying old gen g41 MUST be ignored */
+            application_bytes_gen(41, g41, TRUE, 9999);
+            application_failed_gen(41, g41);
+            application_closed_gen(41, g41);
+            application_udp_session_close(41, g41);
+            {
+                UINT32 id41 = 41; PB_APPLICATION_STATS st41 = {0};
+                CHECK(ProxyBridge_GetApplicationStats(&id41, &st41, 1));
+                CHECK(st41.sent == 0 && st41.received == 0 && st41.established == 0 && st41.failed == 0 && st41.active == 0);
+            }
+
+            /* Close rule 40's sessions + extra spurious closes -> active clamps at 0 (no underflow!) */
+            application_closed_gen(40, g40);
+            application_udp_session_close(40, g40);
+            application_closed_gen(40, g40);
+            application_udp_session_close(40, g40);
+            {
+                UINT32 id40 = 40; PB_APPLICATION_STATS st40 = {0};
+                CHECK(ProxyBridge_GetApplicationStats(&id40, &st40, 1));
+                CHECK(st40.active == 0 && application_udp_active_count(40) == 0);
+            }
+
+            /* Concurrency stress: parallel writers on rules 50 & 51 + concurrent readers + rule 52 retire/reuse churn */
+            const PB_APPLICATION_RULE rs[] = {
+                { 50, RULE_ACTION_PROXY, "w50.exe", "*", "*", "*", RULE_PROTOCOL_BOTH },
+                { 51, RULE_ACTION_PROXY, "w51.exe", "*", "*", "*", RULE_PROTOCOL_BOTH },
+                { 52, RULE_ACTION_PROXY, "w52.exe", "*", "*", "*", RULE_PROTOCOL_BOTH },
+            };
+            CHECK(ProxyBridge_ReplaceApplicationRules(rs, 3));
+            InterlockedExchange(&g_stats_stress_stop, 0);
+            HANDLE wt[4], rt[2], ct;
+            wt[0] = CreateThread(NULL, 0, stats_writer_thread, (LPVOID)(uintptr_t)50, 0, NULL);
+            wt[1] = CreateThread(NULL, 0, stats_writer_thread, (LPVOID)(uintptr_t)50, 0, NULL);
+            wt[2] = CreateThread(NULL, 0, stats_writer_thread, (LPVOID)(uintptr_t)51, 0, NULL);
+            wt[3] = CreateThread(NULL, 0, stats_writer_thread, (LPVOID)(uintptr_t)51, 0, NULL);
+            rt[0] = CreateThread(NULL, 0, stats_reader_thread, NULL, 0, NULL);
+            rt[1] = CreateThread(NULL, 0, stats_reader_thread, NULL, 0, NULL);
+            ct    = CreateThread(NULL, 0, stats_churn_thread, NULL, 0, NULL);
+            WaitForMultipleObjects(4, wt, TRUE, 15000);
+            WaitForSingleObject(ct, 15000);
+            LONG saw_err = InterlockedCompareExchange(&g_stats_stress_stop, 1, 0);
+            WaitForMultipleObjects(2, rt, TRUE, 15000);
+            for (int i = 0; i < 4; i++) CloseHandle(wt[i]);
+            CloseHandle(rt[0]); CloseHandle(rt[1]); CloseHandle(ct);
+            CHECK(saw_err == 0);
+            {
+                /* Rules 50 & 51 were edited in-place (never retired), so 2 writers x 2000 iters MUST sum deterministically! */
+                UINT32 ids[2] = { 50, 51 };
+                PB_APPLICATION_STATS st[2] = {0};
+                CHECK(ProxyBridge_GetApplicationStats(ids, st, 2));
+                for (int k = 0; k < 2; k++)
+                {
+                    CHECK(st[k].sent == 40000 && st[k].received == 80000 &&
+                          st[k].established == 8000 && st[k].failed == 0 &&
+                          st[k].connect_ms == 20000 && st[k].active == 0);
+                    CHECK(application_udp_send_failed_count(ids[k]) == 4000 && application_udp_active_count(ids[k]) == 0);
+                }
+            }
+            CHECK(ProxyBridge_ReplaceApplicationRules(NULL, 0));
+        }
+
         g_application_mode = FALSE;
     }
 

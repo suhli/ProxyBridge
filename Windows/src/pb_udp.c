@@ -19,7 +19,7 @@
 int   g_udp_max_sessions    = UDP_MAX_SESSIONS;
 DWORD g_udp_session_idle_ms = UDP_SESSION_IDLE_MS;
 
-typedef struct { SOCKET ctrl, udp; struct sockaddr_in relay; UINT32 proxy_ip; UINT16 port; } UDP_ASSOC;
+typedef struct { SOCKET ctrl, udp; struct sockaddr_in relay; UINT32 proxy_ip; UINT16 port; UINT64 setup_ms; } UDP_ASSOC;
 
 typedef struct {
     UINT32 id, gen;                  // proxy config and its version; id 0 = free slot
@@ -35,6 +35,8 @@ typedef struct UDP_SESSION {
     UINT8 app_ip[16];
     UINT64 flow_id;                  // conntrack flow generation (rotates on port reuse / socket reopen)
     UINT32 cfg, gen, rule_id; DWORD pid;
+    LONG rule_gen;                   // application rule generation (prevents retired-rule stats crosstalk)
+    BOOL stats_opened;               // TRUE once application_udp_session_open() has been called for this session
     UDP_ASSOC a;                     // own association; a.udp == INVALID_SOCKET: rides the shared one (standard mode only)
     UINT8 last[22];                  // shared only: header of the last datagram sent, to match the replies
     ULONGLONG seen;
@@ -128,7 +130,9 @@ static void assoc_close(UDP_ASSOC *a)
 // Blocking (bounded: 2 s connect + 3 s handshake), so only the worker calls it.
 static BOOL assoc_open(const PROXY_CONFIG *cfg, UDP_ASSOC *a)
 {
+    ULONGLONG t0 = GetTickCount64();
     a->ctrl = a->udp = INVALID_SOCKET;
+    a->setup_ms = 0;
     UINT32 ip = resolve_hostname(cfg->host);
     SOCKET t = ip ? socket(AF_INET, SOCK_STREAM, 0) : INVALID_SOCKET;
     if (t == INVALID_SOCKET) return FALSE;
@@ -166,6 +170,7 @@ static BOOL assoc_open(const PROXY_CONFIG *cfg, UDP_ASSOC *a)
     a->port = ntohs(la.sin_port);
     own_port(a->port, TRUE);        // before its first datagram reaches WinDivert
     a->ctrl = t; a->udp = u;
+    a->setup_ms = GetTickCount64() - t0;
     return TRUE;
 }
 
@@ -300,6 +305,11 @@ static void sess_close(UDP_SESSION *s)
     if (s->a.udp != INVALID_SOCKET) g_own_n--;
     else { for (pp = &g_riders; *pp != s; pp = &(*pp)->rnext) {} *pp = s->rnext; }
     assoc_close(&s->a);
+    if (s->stats_opened)
+    {
+        s->stats_opened = FALSE;
+        application_udp_session_close(s->rule_id, s->rule_gen);
+    }
     s->dead = TRUE;
     s->next = g_dead; g_dead = s;    // freed when the poll set is rebuilt: it may still have entries in this round
     g_dirty = TRUE;
@@ -309,9 +319,10 @@ static BOOL pop_live_spare(UINT32 cfg, UINT32 gen, UDP_ASSOC *out, BOOL *proxy_f
 {
     *proxy_failed = FALSE;
     out->ctrl = out->udp = INVALID_SOCKET;
+    out->setup_ms = 0;
     for (;;)
     {
-        UDP_ASSOC cand = { INVALID_SOCKET, INVALID_SOCKET, {0}, 0, 0 };
+        UDP_ASSOC cand = { INVALID_SOCKET, INVALID_SOCKET, {0}, 0, 0, 0 };
         EnterCriticalSection(&g_up_cs);
         UDP_PROXY *p = up_find(cfg);
         if (p && p->gen == gen)
@@ -330,13 +341,13 @@ static BOOL pop_live_spare(UINT32 cfg, UINT32 gen, UDP_ASSOC *out, BOOL *proxy_f
     }
 }
 
-static UDP_SESSION *sess_new(UINT16 port, BOOL v6, const PROXY_CONFIG *c, DWORD pid, UINT32 rule_id, UINT64 flow_id, const UINT8 app_ip[16])
+static UDP_SESSION *sess_new(UINT16 port, BOOL v6, const PROXY_CONFIG *c, DWORD pid, UINT32 rule_id, LONG rule_gen, UINT64 flow_id, const UINT8 app_ip[16])
 {
     BOOL app_mode = g_application_mode;
     int cap = g_udp_max_sessions;
     if (cap <= 0 || cap > UDP_MAX_SESSIONS) cap = UDP_MAX_SESSIONS;
 
-    UDP_ASSOC own = { INVALID_SOCKET, INVALID_SOCKET, {0}, 0, 0 };
+    UDP_ASSOC own = { INVALID_SOCKET, INVALID_SOCKET, {0}, 0, 0, 0 };
     if (g_own_n < cap)
     {
         BOOL pfail = FALSE;
@@ -374,13 +385,18 @@ static UDP_SESSION *sess_new(UINT16 port, BOOL v6, const PROXY_CONFIG *c, DWORD 
     UDP_SESSION *s = (UDP_SESSION *)calloc(1, sizeof(*s));
     if (s == NULL) { assoc_close(&own); return NULL; }
     s->port = port; s->v6 = v6; s->cfg = c->config_id; s->gen = c->gen;
-    s->rule_id = rule_id; s->flow_id = flow_id; s->pid = pid;
+    s->rule_id = rule_id; s->rule_gen = rule_gen; s->flow_id = flow_id; s->pid = pid;
     memcpy(s->app_ip, app_ip, 16);
     s->a = own;
     if (s->a.udp != INVALID_SOCKET) g_own_n++;
     else { s->rnext = g_riders; g_riders = s; }
     UDP_SESSION **b = sess_bucket(port, v6);
     s->next = *b; *b = s;
+    if (s->rule_id != 0 && s->a.udp != INVALID_SOCKET)
+    {
+        s->stats_opened = TRUE;
+        application_udp_session_open(s->rule_id, s->rule_gen, s->a.setup_ms);
+    }
     g_dirty = TRUE;
     return s;
 }
@@ -402,8 +418,8 @@ static void from_app(BOOL v6, UINT16 port, UINT8 *buf, int n)
 {
     int h = hdr_len(v6);
     if (n < h || buf[3] != (v6 ? SOCKS5_ATYP_IPV6 : SOCKS5_ATYP_IPV4)) return;
-    UINT32 cfg_id = 0, rule_id = 0; DWORD pid = 0; UINT64 flow_id = 0; UINT8 app[16] = {0};
-    BOOL known = udp_flow_get(port, v6, 0, 0, &cfg_id, &pid, &rule_id, &flow_id, app);
+    UINT32 cfg_id = 0, rule_id = 0; DWORD pid = 0; LONG rule_gen = 0; UINT64 flow_id = 0; UINT8 app[16] = {0};
+    BOOL known = udp_flow_get(port, v6, 0, 0, &cfg_id, &pid, &rule_id, &rule_gen, &flow_id, app);
     PROXY_CONFIG *c = known ? find_proxy_config(cfg_id) : NULL;
     UDP_SESSION *s = sess_find(port, v6);
 
@@ -414,29 +430,29 @@ static void from_app(BOOL v6, UINT16 port, UINT8 *buf, int n)
         return;
     }
 
-    // Rotate session whenever proxy, generation, PID, rule, flow identity, or local IP changed.
+    // Rotate session whenever proxy, generation, PID, rule, rule generation, flow identity, or local IP changed.
     if (s && (c == NULL || c->type != PROXY_TYPE_SOCKS5 || c->config_id != s->cfg || c->gen != s->gen ||
-              pid != s->pid || rule_id != s->rule_id || flow_id != s->flow_id ||
+              pid != s->pid || rule_id != s->rule_id || rule_gen != s->rule_gen || flow_id != s->flow_id ||
               memcmp(app, s->app_ip, v6 ? 16 : 4) != 0))
     {
-        log_message("[UDP] Session identity changed on port %u (pid %lu->%lu, rule %u->%u, flow %llu->%llu); closing old association",
+        log_message("[UDP] Session identity changed on port %u (pid %lu->%lu, rule %u/%ld->%u/%ld, flow %llu->%llu); closing old association",
                     (unsigned)port, (unsigned long)s->pid, (unsigned long)pid,
-                    (unsigned)s->rule_id, (unsigned)rule_id,
+                    (unsigned)s->rule_id, (long)s->rule_gen, (unsigned)rule_id, (long)rule_gen,
                     (unsigned long long)s->flow_id, (unsigned long long)flow_id);
         sess_close(s);
         s = NULL;
     }
     if (s == NULL && c && c->type == PROXY_TYPE_SOCKS5)
     {
-        s = sess_new(port, v6, c, pid, rule_id, flow_id, app);
-        if (s == NULL) application_failed(rule_id);
+        s = sess_new(port, v6, c, pid, rule_id, rule_gen, flow_id, app);
+        if (s == NULL) application_failed_gen(rule_id, rule_gen);
     }
     if (s == NULL) return;
     s->seen = GetTickCount64();
     UDP_ASSOC sh, *a = &s->a;
     if (a->udp == INVALID_SOCKET)
     {
-        if (!shared_of(s->cfg, &sh)) { application_failed(s->rule_id); SetEvent(g_up_wake); return; }   // standard mode: proxy unreachable
+        if (!shared_of(s->cfg, &sh)) { application_failed_gen(s->rule_id, s->rule_gen); SetEvent(g_up_wake); return; }   // standard mode: proxy unreachable
         a = &sh;
         memcpy(s->last, buf, h);
     }
@@ -444,11 +460,11 @@ static void from_app(BOOL v6, UINT16 port, UINT8 *buf, int n)
     if (sent == n)
     {
         udp_flow_acct(s->port, s->v6, s->flow_id, (UINT32)(n - h), 0);
-        application_bytes(s->rule_id, TRUE, (UINT32)(n - h));
+        application_bytes_gen(s->rule_id, s->rule_gen, TRUE, (UINT32)(n - h));
     }
     else
     {
-        application_failed(s->rule_id);
+        application_udp_send_failed(s->rule_id, s->rule_gen);
     }
 }
 
@@ -474,7 +490,11 @@ static void to_app(UDP_SESSION *s, UINT8 *buf, int n)
     if (sent == n)
     {
         udp_flow_acct(s->port, s->v6, s->flow_id, 0, (UINT32)(n - h));
-        application_bytes(s->rule_id, FALSE, (UINT32)(n - h));
+        application_bytes_gen(s->rule_id, s->rule_gen, FALSE, (UINT32)(n - h));
+    }
+    else
+    {
+        application_udp_send_failed(s->rule_id, s->rule_gen);
     }
 }
 
