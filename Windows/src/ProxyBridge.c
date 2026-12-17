@@ -38,6 +38,13 @@ HANDLE cleanup_thread = NULL;
 PID_CACHE_ENTRY *pid_cache[PID_CACHE_SIZE] = {NULL};
 volatile BOOL g_has_active_rules = FALSE;
 volatile BOOL g_application_mode = FALSE;
+volatile LONG g_policy_gen = 1;
+
+void policy_bump_generation(void)
+{
+    InterlockedIncrement(&g_policy_gen);
+    udp_direct_reset();
+}
 // Set when at least one enabled rule carries a domain filter. Gates the DNS-cache
 // lookup in match_rule so setups without domain rules pay zero extra cost.
 volatile BOOL g_has_domain_rules = FALSE;
@@ -1285,8 +1292,11 @@ PROXYBRIDGE_API void ProxyBridge_SetEnabled(BOOL enable)
     BOOL was = g_proxy_enabled;
     g_proxy_enabled = enable ? TRUE : FALSE;
     if (was != g_proxy_enabled)
+    {
+        policy_bump_generation();
         log_message(enable ? "ProxyBridge enabled: rules apply to new connections"
                            : "ProxyBridge paused: new connections go direct (connections already proxied continue)");
+    }
 }
 
 PROXYBRIDGE_API void ProxyBridge_SetLogCallback(LogCallback callback)

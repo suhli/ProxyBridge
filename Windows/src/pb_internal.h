@@ -111,6 +111,7 @@ typedef struct CONNECTION_INFO {
     UINT8  fin_flags;                  // TCP: 1 = app sent FIN, 2 = relay sent FIN (entry dropped when both seen)
     DWORD  pid;                        // owning process (shown in the live connections view)
     UINT32 rule_id;                    // rule that matched (live connections view)
+    LONG   policy_gen;                 // g_policy_gen when this entry was recorded (stale UDP flows re-evaluate on policy change)
     volatile LONG64 up_bytes;          // UDP: payload bytes app -> proxy
     volatile LONG64 down_bytes;        // UDP: payload bytes proxy -> app
 } CONNECTION_INFO;
@@ -202,6 +203,8 @@ extern PID_CACHE_ENTRY *pid_cache[PID_CACHE_SIZE];
 extern volatile BOOL g_has_active_rules;
 extern volatile BOOL g_has_domain_rules;
 extern volatile BOOL g_application_mode;
+extern volatile LONG g_policy_gen;
+void policy_bump_generation(void);
 void application_bytes(UINT32 id, BOOL upload, UINT32 size);
 void application_connected(UINT32 id, UINT64 elapsed_ms);
 void application_failed(UINT32 id);

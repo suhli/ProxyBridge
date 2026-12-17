@@ -169,21 +169,86 @@ int main(void)
         CHECK(stats.sent == 100 && stats.received == 200 && stats.established == 1 &&
               stats.connect_ms == 12 && stats.active == 0);
 
-        /* Application mode fail-closed semantics: PROXY with no proxy config -> BLOCK; unmatched app -> DIRECT */
+        /* Application mode fail-closed semantics:
+           - missing/invalid proxy -> BLOCK (TCP & UDP)
+           - HTTP proxy on UDP -> BLOCK (TCP stays PROXY)
+           - CHAIN proxy on UDP -> BLOCK (TCP stays PROXY while hops exist; broken chain -> BLOCK on TCP & UDP)
+           - SOCKS5 proxy on TCP & UDP -> PROXY
+           - unmatched app -> DIRECT
+           - explicit DIRECT -> DIRECT; explicit BLOCK -> BLOCK
+           - non-application mode restores upstream DIRECT fallback */
         CHECK(usable_action(RULE_ACTION_PROXY, 0, FALSE) == RULE_ACTION_BLOCK);
+        CHECK(usable_action(RULE_ACTION_PROXY, 0, TRUE)  == RULE_ACTION_BLOCK);
         CHECK(usable_action(RULE_ACTION_PROXY, 9999, FALSE) == RULE_ACTION_BLOCK);
+        CHECK(usable_action(RULE_ACTION_PROXY, 9999, TRUE)  == RULE_ACTION_BLOCK);
+
+        UINT32 http_id   = ProxyBridge_AddProxyConfig(PROXY_TYPE_HTTP,   "127.0.0.1", 8080, "", "", FALSE);
+        UINT32 socks5_id = ProxyBridge_AddProxyConfig(PROXY_TYPE_SOCKS5, "127.0.0.1", 1080, "", "", FALSE);
+        char chain_list[32];
+        snprintf(chain_list, sizeof(chain_list), "%u,%u", socks5_id, http_id);
+        UINT32 chain_id  = ProxyBridge_AddProxyConfig(PROXY_TYPE_CHAIN,  chain_list, 1, "", "", FALSE);
+        CHECK(http_id > 0 && socks5_id > 0 && chain_id > 0);
+
+        CHECK(usable_action(RULE_ACTION_PROXY, http_id,   FALSE) == RULE_ACTION_PROXY);
+        CHECK(usable_action(RULE_ACTION_PROXY, http_id,   TRUE)  == RULE_ACTION_BLOCK);   /* HTTP cannot carry UDP -> fail-closed BLOCK */
+        CHECK(usable_action(RULE_ACTION_PROXY, socks5_id, FALSE) == RULE_ACTION_PROXY);
+        CHECK(usable_action(RULE_ACTION_PROXY, socks5_id, TRUE)  == RULE_ACTION_PROXY);
+        CHECK(usable_action(RULE_ACTION_PROXY, chain_id,  FALSE) == RULE_ACTION_PROXY);
+        CHECK(usable_action(RULE_ACTION_PROXY, chain_id,  TRUE)  == RULE_ACTION_BLOCK);   /* CHAIN cannot carry UDP -> fail-closed BLOCK */
+
+        /* Deleting a hop breaks the chain -> fail-closed BLOCK on both TCP and UDP in application mode */
+        CHECK(ProxyBridge_DeleteProxyConfig(http_id));
+        CHECK(usable_action(RULE_ACTION_PROXY, chain_id, FALSE) == RULE_ACTION_BLOCK);
+        CHECK(usable_action(RULE_ACTION_PROXY, chain_id, TRUE)  == RULE_ACTION_BLOCK);
+
+        /* Non-application mode restores upstream DIRECT fallback for unsupported UDP / broken chain / missing proxy */
+        g_application_mode = FALSE;
+        http_id = ProxyBridge_AddProxyConfig(PROXY_TYPE_HTTP, "127.0.0.1", 8080, "", "", FALSE);
+        CHECK(usable_action(RULE_ACTION_PROXY, http_id,  TRUE)  == RULE_ACTION_DIRECT);
+        CHECK(usable_action(RULE_ACTION_PROXY, chain_id, FALSE) == RULE_ACTION_DIRECT);
+        CHECK(usable_action(RULE_ACTION_PROXY, chain_id, TRUE)  == RULE_ACTION_DIRECT);
+        CHECK(usable_action(RULE_ACTION_PROXY, 9999,     FALSE) == RULE_ACTION_DIRECT);
+
+        /* Verify IPv4 & IPv6 rule matching + dynamic replacement + UDP cache invalidation in application mode */
         const PB_APPLICATION_RULE app_only[] = {
             {0, RULE_ACTION_DIRECT, "mihomo.exe", "*", "*", "*", RULE_PROTOCOL_BOTH},
             {11, RULE_ACTION_PROXY, "app_a.exe", "*", "*", "*", RULE_PROTOCOL_BOTH},
+            {12, RULE_ACTION_BLOCK, "app_b.exe", "*", "*", "*", RULE_PROTOCOL_UDP},
         };
-        CHECK(ProxyBridge_ReplaceApplicationRules(app_only, 2));
+        CHECK(ProxyBridge_ReplaceApplicationRules(app_only, 3));
+        UINT32 dst4 = inet_addr("8.8.8.8");
+        UINT8  dst6[16] = { 0x20, 0x01, 0x48, 0x60, 0,0,0,0, 0,0,0,0, 0,0,0x88,0x88 };
         CHECK(m4("mihomo.exe", "8.8.8.8", 443) == RULE_ACTION_DIRECT);
         CHECK(m4("unmatched.exe", "8.8.8.8", 443) == RULE_ACTION_DIRECT);
         CHECK(m4("app_a.exe", "8.8.8.8", 443) == RULE_ACTION_PROXY && g_tl_rule_id == 11);
-        /* Non-application mode restores upstream DIRECT fallback when no proxy exists */
-        g_application_mode = FALSE;
-        CHECK(usable_action(RULE_ACTION_PROXY, 0, FALSE) == RULE_ACTION_DIRECT);
+        CHECK(match_rule_v6("app_a.exe", dst6, 443, TRUE, NULL) == RULE_ACTION_PROXY && g_tl_rule_id == 11);
+        CHECK(match_rule_v6("app_b.exe", dst6, 443, TRUE, NULL) == RULE_ACTION_BLOCK && g_tl_rule_id == 12);
+        CHECK(match_rule_v6("unmatched.exe", dst6, 443, TRUE, NULL) == RULE_ACTION_DIRECT);
+
+        /* Cached UDP DIRECT decisions and tracked UDP flows must be invalidated immediately on rule or proxy change */
+        udp_direct_remember(FALSE, &dst4, 54321, 53);
+        udp_direct_remember(TRUE,  dst6,  54322, 443);
+        CHECK(udp_direct_cached(FALSE, &dst4, 54321, 53));
+        CHECK(udp_direct_cached(TRUE,  dst6,  54322, 443));
+        add_connection(54323, TRUE, htonl(INADDR_LOOPBACK), dst4, 443, socks5_id, 1001, 11);
+        CHECK(udp_flow_validate(54323, FALSE, dst4, NULL, 443));
+
         CHECK(ProxyBridge_ReplaceApplicationRules(NULL, 0));
+        CHECK(!udp_direct_cached(FALSE, &dst4, 54321, 53));
+        CHECK(!udp_direct_cached(TRUE,  dst6,  54322, 443));
+        CHECK(!udp_flow_validate(54323, FALSE, dst4, NULL, 443));
+
+        /* Proxy edit also invalidates stale UDP direct & flow caches */
+        udp_direct_remember(FALSE, &dst4, 54321, 53);
+        add_connection(54324, TRUE, htonl(INADDR_LOOPBACK), dst4, 443, socks5_id, 1001, 11);
+        CHECK(ProxyBridge_EditProxyConfig(socks5_id, PROXY_TYPE_HTTP, "127.0.0.1", 8081, "", "", FALSE));
+        CHECK(!udp_direct_cached(FALSE, &dst4, 54321, 53));
+        CHECK(!udp_flow_validate(54324, FALSE, dst4, NULL, 443));
+
+        CHECK(ProxyBridge_DeleteProxyConfig(chain_id));
+        CHECK(ProxyBridge_DeleteProxyConfig(http_id));
+        CHECK(ProxyBridge_DeleteProxyConfig(socks5_id));
+        g_application_mode = FALSE;
     }
 
     return pbtest_done("test_rules_match");

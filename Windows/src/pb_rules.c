@@ -1009,6 +1009,7 @@ PROXYBRIDGE_API BOOL ProxyBridge_ReplaceApplicationRules(const PB_APPLICATION_RU
     g_has_domain_rules = has_domain;
     g_has_active_rules = next != NULL;
     ReleaseSRWLockExclusive(&g_rules_lock);
+    policy_bump_generation();
     free_rule_list(old);
     return TRUE;
 }
@@ -1277,6 +1278,7 @@ PROXYBRIDGE_API BOOL ProxyBridge_MoveRuleToPosition(UINT32 rule_id, UINT32 new_p
 
     ReleaseSRWLockExclusive(&g_rules_lock);
 
+    policy_bump_generation();
     log_message("Moved rule ID %u to position %u", rule_id, new_position);
     return TRUE;
 }
@@ -1313,5 +1315,6 @@ void update_has_active_rules(void)
     if (has_domain && !g_has_domain_rules && running)
         flush_dns_resolver_cache();
     g_has_domain_rules = has_domain;
+    policy_bump_generation();
 }
 

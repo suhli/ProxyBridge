@@ -50,15 +50,49 @@ BOOL is_proxy_config_used_for_udp(UINT32 config_id)
     return referenced;
 }
 
-// A PROXY verdict that cannot be carried out goes direct: the rule's proxy or chain is gone, or the traffic is UDP
-// and the proxy carries none (HTTP proxies and chains are TCP only). Other verdicts pass through.
+static volatile LONG64 g_policy_reject_last_tick = 0;
+
+static void log_policy_reject(const char *reason, UINT32 proxy_config_id, BOOL is_udp)
+{
+    ULONGLONG now = GetTickCount64();
+    LONGLONG prev = InterlockedCompareExchange64(&g_policy_reject_last_tick, 0, 0);
+    if (prev == 0 || (now > (ULONGLONG)prev && now - (ULONGLONG)prev >= 5000))
+    {
+        if (InterlockedCompareExchange64(&g_policy_reject_last_tick, (LONGLONG)now, prev) == prev)
+            log_message("[POLICY] Application mode fail-closed BLOCK (%s, proto=%s, proxy_id=%u)",
+                        reason, is_udp ? "UDP" : "TCP", (unsigned)proxy_config_id);
+    }
+}
+
+// A PROXY verdict that cannot be carried out goes direct in standard mode (matching upstream v4.4.0),
+// and fails closed (BLOCK) in application mode so proxied app traffic never silently leaks direct.
 RuleAction usable_action(RuleAction action, UINT32 proxy_config_id, BOOL is_udp)
 {
     if (action != RULE_ACTION_PROXY) return action;
     PROXY_CONFIG *cfg = find_proxy_config(proxy_config_id);
     if (cfg == NULL || cfg->host[0] == '\0' || cfg->port == 0)
+    {
+        if (g_application_mode)
+            log_policy_reject("proxy config missing or invalid", proxy_config_id, is_udp);
         return g_application_mode ? RULE_ACTION_BLOCK : RULE_ACTION_DIRECT;
-    if (is_udp && cfg->type != PROXY_TYPE_SOCKS5) return RULE_ACTION_DIRECT;
+    }
+    if (is_udp && cfg->type != PROXY_TYPE_SOCKS5)
+    {
+        if (g_application_mode)
+            log_policy_reject(cfg->type == PROXY_TYPE_CHAIN ? "UDP not supported by proxy chain" : "UDP not supported by HTTP proxy",
+                              proxy_config_id, TRUE);
+        return g_application_mode ? RULE_ACTION_BLOCK : RULE_ACTION_DIRECT;
+    }
+    if (cfg->type == PROXY_TYPE_CHAIN)
+    {
+        PROXY_CONFIG *hops[MAX_CHAIN_HOPS];
+        if (proxy_route(cfg, hops) == 0)
+        {
+            if (g_application_mode)
+                log_policy_reject("proxy chain has missing or invalid hop", proxy_config_id, is_udp);
+            return g_application_mode ? RULE_ACTION_BLOCK : RULE_ACTION_DIRECT;
+        }
+    }
     return action;
 }
 
@@ -183,6 +217,7 @@ PROXYBRIDGE_API UINT32 ProxyBridge_AddProxyConfig(ProxyType type, const char* pr
     {
         chain_apply(cfg, hop_ids, hop_n);
         g_proxy_config_count++;
+        policy_bump_generation();
         log_message("Added proxy chain ID %u: %d proxies", cfg->config_id, hop_n);
         return cfg->config_id;
     }
@@ -195,6 +230,7 @@ PROXYBRIDGE_API UINT32 ProxyBridge_AddProxyConfig(ProxyType type, const char* pr
     if (password != NULL) strncpy_s(cfg->password, sizeof(cfg->password), password, _TRUNCATE);
 
     g_proxy_config_count++;
+    policy_bump_generation();
     log_message("Added proxy config ID %u: %s:%u (type %d)", cfg->config_id, cfg->host, cfg->port, cfg->type);
     return cfg->config_id;
 }
@@ -225,6 +261,7 @@ PROXYBRIDGE_API BOOL ProxyBridge_EditProxyConfig(UINT32 config_id, ProxyType typ
             {
                 for (int k = 0; k < hop_n; k++) if (hop_ids[k] == config_id) return FALSE;   // never a hop of itself
                 chain_apply(cfg, hop_ids, hop_n);
+                policy_bump_generation();
                 log_message("Edited proxy chain ID %u: %d proxies", config_id, hop_n);
                 return TRUE;
             }
@@ -239,6 +276,7 @@ PROXYBRIDGE_API BOOL ProxyBridge_EditProxyConfig(UINT32 config_id, ProxyType typ
             if (username != NULL) strncpy_s(cfg->username, sizeof(cfg->username), username, _TRUNCATE);
             if (password != NULL) strncpy_s(cfg->password, sizeof(cfg->password), password, _TRUNCATE);
 
+            policy_bump_generation();
             log_message("Edited proxy config ID %u: %s:%u (type %d)", config_id, cfg->host, cfg->port, cfg->type);
             return TRUE;
         }
@@ -259,6 +297,7 @@ PROXYBRIDGE_API BOOL ProxyBridge_DeleteProxyConfig(UINT32 config_id)
                 memmove(&g_proxy_configs[i], &g_proxy_configs[i + 1], remaining * sizeof(PROXY_CONFIG));
 
             g_proxy_config_count--;
+            policy_bump_generation();
             log_message("Deleted proxy config ID %u", config_id);
             return TRUE;
         }
