@@ -1,34 +1,131 @@
 name: Build Windows
 
-# runs only when something in Windows/ (or this workflow) changes
+# Runs on Windows/ changes, pull requests, and manual workflow_dispatch (publishes to GitHub Release
+# by default in addition to workflow artifacts, supporting tag suffixes like -clash-bundled).
 on:
   push:
-    branches: [ master, dev ]
+    branches: [ master, dev, verge-integration ]
     paths:
       - 'Windows/**'
       - '!Windows/**.md'
       - '.github/workflows/build-windows.yml'
   pull_request:
-    branches: [ master, dev ]
+    branches: [ master, dev, verge-integration ]
     paths:
       - 'Windows/**'
       - '!Windows/**.md'
       - '.github/workflows/build-windows.yml'
   workflow_dispatch:
+    inputs:
+      publish_release:
+        description: 'Publish build outputs to GitHub Release (in addition to workflow artifacts)'
+        required: false
+        type: boolean
+        default: true
+      tag:
+        description: 'Release tag (e.g. v4.4.0-clash-bundled; leave empty to use v<version><tag_suffix>)'
+        required: false
+        type: string
+        default: ''
+      tag_suffix:
+        description: 'Tag suffix used when tag is empty (e.g. -clash-bundled)'
+        required: false
+        type: string
+        default: '-clash-bundled'
+      prerelease:
+        description: 'Mark GitHub Release as pre-release'
+        required: false
+        type: boolean
+        default: false
+      draft:
+        description: 'Create GitHub Release as draft'
+        required: false
+        type: boolean
+        default: false
+      run_e2e:
+        description: 'Run best-effort real-traffic E2E tests (slow)'
+        required: false
+        type: boolean
+        default: false
 
 permissions:
-  contents: read
+  contents: write
+  actions: read
+
+concurrency:
+  group: '${{ github.workflow }} - ${{ github.head_ref || github.ref }}'
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
 
 jobs:
   build:
     runs-on: windows-latest
     permissions:
-      contents: read
+      contents: write
       actions: read
 
     steps:
     - name: Checkout code
       uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+
+    - name: Resolve release metadata
+      id: meta
+      shell: pwsh
+      env:
+        EVENT_NAME: ${{ github.event_name }}
+        REF_TYPE: ${{ github.ref_type }}
+        REF_NAME: ${{ github.ref_name }}
+        INPUT_PUBLISH_RELEASE: ${{ inputs.publish_release }}
+        INPUT_TAG: ${{ inputs.tag }}
+        INPUT_TAG_SUFFIX: ${{ inputs.tag_suffix }}
+        INPUT_PRERELEASE: ${{ inputs.prerelease }}
+        INPUT_DRAFT: ${{ inputs.draft }}
+      run: |
+        $ErrorActionPreference = 'Stop'
+        $PSNativeCommandUseErrorActionPreference = $true
+
+        $tag = ''
+        $publishRelease = 'false'
+        $isPrerelease = 'false'
+        $isDraft = 'false'
+
+        if ($env:EVENT_NAME -eq 'push' -and $env:REF_TYPE -eq 'tag') {
+          $tag = $env:REF_NAME.Trim()
+          $publishRelease = 'true'
+          $isPrerelease = if ($tag -match '(^|[-._])(alpha|beta|rc)([-.0-9_]|$)') { 'true' } else { 'false' }
+          $isDraft = 'false'
+        } elseif ($env:EVENT_NAME -eq 'workflow_dispatch') {
+          $publishRelease = if ($env:INPUT_PUBLISH_RELEASE -eq 'true') { 'true' } else { 'false' }
+          if ($publishRelease -eq 'true') {
+            $tag = $env:INPUT_TAG.Trim()
+            if (-not $tag) {
+              $resH = Get-Content -LiteralPath 'Windows/gui/res/resource.h' -Raw
+              $verMatch = [regex]::Match($resH, 'PB_VER_STR\s+"([^"]+)"')
+              if (-not $verMatch.Success) {
+                throw 'Could not parse PB_VER_STR from Windows/gui/res/resource.h'
+              }
+              $suffix = $env:INPUT_TAG_SUFFIX.Trim()
+              if ($suffix -and -not ($suffix.StartsWith('-') -or $suffix.StartsWith('_'))) {
+                $suffix = "-$suffix"
+              }
+              $tag = "v$($verMatch.Groups[1].Value)$suffix"
+            }
+            $isPrerelease = if ($env:INPUT_PRERELEASE -eq 'true') { 'true' } else { 'false' }
+            $isDraft = if ($env:INPUT_DRAFT -eq 'true') { 'true' } else { 'false' }
+          }
+        }
+
+        if ($publishRelease -eq 'true') {
+          if ($tag -match '[/\\:*?"<>|\s]') {
+            throw "Release tag '$tag' contains invalid filename or whitespace characters."
+          }
+          git check-ref-format "refs/tags/$tag" | Out-Null
+        }
+
+        "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+        "publish_release=$publishRelease" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+        "prerelease=$isPrerelease" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+        "draft=$isDraft" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+        Write-Host "Release metadata: publish=$publishRelease, tag='$tag', prerelease=$isPrerelease, draft=$isDraft"
 
     - name: Install NSIS
       run: |
@@ -75,16 +172,22 @@ jobs:
         }
       shell: pwsh
 
-    # Tests build from the real sources and never load the WinDivert driver or touch the network, so they run on
-    # a hosted runner. They run before the build so a failing change is reported first. See Windows\tests\.
-    - name: Run tests (engine, profiles, parsers, service, proxy protocols, CLI, static checks)
+    - name: Build Core DLL via CMake (Clash Verge Rev entry point)
+      shell: pwsh
+      run: |
+        $ErrorActionPreference = 'Stop'
+        $PSNativeCommandUseErrorActionPreference = $true
+        cmake -S Windows -B build/verge-cmake-release -A x64 -DWINDIVERT_ROOT=C:/WinDivert-2.2.2-A
+        cmake --build build/verge-cmake-release --config Release --target ProxyBridgeCore --parallel
+        Copy-Item 'C:\WinDivert-2.2.2-A\x64\WinDivert.dll' 'build/verge-cmake-release/Release/' -Force
+        Copy-Item 'C:\WinDivert-2.2.2-A\x64\WinDivert64.sys' 'build/verge-cmake-release/Release/' -Force
+
+    - name: Run tests (engine, rules, UDP, lifecycle, ABI, service, CLI, static checks)
       run: |
         cd Windows
         .\tests\run_tests.ps1 -SkipUi
       shell: pwsh
 
-    # The GUI tests create real windows (the Proxy Rules window and the main window) and need a desktop session;
-    # they are a separate step so a runner without one is easy to tell apart from a real failure.
     - name: Run GUI tests (Proxy Rules window, main window, dialogs)
       run: |
         cd Windows
@@ -106,12 +209,8 @@ jobs:
         .\compile.ps1 -NoSign
       shell: pwsh
 
-    # The unit tests above use made-up data. This step runs the REAL engine and WinDivert driver (through the CLI) with a
-    # real SOCKS5 proxy (Nexus Proxy), a small real HTTP proxy and real requests to real servers, and checks that traffic
-    # goes where the rules say. It loads a kernel driver, so it only runs here on the disposable runner (the script
-    # refuses to run elsewhere). Best effort for now: it depends on the internet and on the hosted runner allowing the
-    # driver, so a failure is reported without failing the build. See Windows\tests\e2e\run_e2e.ps1.
     - name: Real-traffic end-to-end tests (best effort)
+      if: ${{ (github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref_type != 'tag')) || inputs.run_e2e }}
       continue-on-error: true
       timeout-minutes: 25
       run: |
@@ -119,11 +218,8 @@ jobs:
         .\tests\e2e\run_e2e.ps1 -PbDir .\output
       shell: pwsh
 
-    # The same idea for the parts around the engine: it runs the real installer, the ProxyBridge Service, the app's own
-    # client code (Live Connections, pause, logging switches, rule changes, permissions), the real app and the real
-    # uninstaller. It installs ProxyBridge on the runner, so it runs after the step above. Best effort, same reasons.
-    # See Windows\tests\e2e\run_e2e_service.ps1.
     - name: Real-traffic end-to-end tests, installer and service (best effort)
+      if: ${{ (github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref_type != 'tag')) || inputs.run_e2e }}
       continue-on-error: true
       timeout-minutes: 25
       run: |
@@ -132,7 +228,7 @@ jobs:
       shell: pwsh
 
     - name: Upload end-to-end logs
-      if: always()
+      if: ${{ always() && ((github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref_type != 'tag')) || inputs.run_e2e) }}
       uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
       with:
         name: ProxyBridge-E2E-Logs-${{ github.sha }}
@@ -150,9 +246,82 @@ jobs:
     - name: Upload artifacts
       uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
       with:
-        name: ProxyBridge-Build-${{ github.sha }}
-        path: Windows/output/
+        name: ProxyBridge-Build-${{ steps.meta.outputs.tag || github.sha }}
+        path: |
+          Windows/output/
+          build/verge-cmake-release/Release/ProxyBridgeCore.dll
         retention-days: 30
+
+    - name: Publish GitHub Release
+      if: ${{ steps.meta.outputs.publish_release == 'true' }}
+      shell: pwsh
+      env:
+        GH_TOKEN: ${{ github.token }}
+        RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+        IS_PRERELEASE: ${{ steps.meta.outputs.prerelease }}
+        IS_DRAFT: ${{ steps.meta.outputs.draft }}
+      run: |
+        $ErrorActionPreference = 'Stop'
+        $PSNativeCommandUseErrorActionPreference = $true
+
+        $tag = $env:RELEASE_TAG
+        $releaseDir = Join-Path $PWD 'Windows/release-assets'
+        if (Test-Path -LiteralPath $releaseDir) { Remove-Item -LiteralPath $releaseDir -Recurse -Force }
+        New-Item -ItemType Directory -Force -Path $releaseDir | Out-Null
+
+        $assets = @()
+
+        # 1. Core DLL bundle for Clash Verge Rev (ProxyBridgeCore.dll + WinDivert runtime + LICENSE)
+        $coreStage = Join-Path $releaseDir 'core-stage'
+        New-Item -ItemType Directory -Force -Path $coreStage | Out-Null
+        Copy-Item -LiteralPath 'build/verge-cmake-release/Release/ProxyBridgeCore.dll' -Destination $coreStage -Force
+        Copy-Item -LiteralPath 'C:\WinDivert-2.2.2-A\x64\WinDivert.dll' -Destination $coreStage -Force
+        Copy-Item -LiteralPath 'C:\WinDivert-2.2.2-A\x64\WinDivert64.sys' -Destination $coreStage -Force
+        if (Test-Path -LiteralPath 'LICENSE') {
+          Copy-Item -LiteralPath 'LICENSE' -Destination $coreStage -Force
+        }
+        $coreZip = Join-Path $releaseDir "ProxyBridgeCore-${tag}-x64.zip"
+        Compress-Archive -Path "$coreStage/*" -DestinationPath $coreZip -Force
+        $assets += $coreZip
+
+        # 2. NSIS Installer (when built)
+        $installers = @(Get-ChildItem -LiteralPath 'Windows/output' -Filter 'ProxyBridge-Setup-*.exe' -File -ErrorAction SilentlyContinue)
+        if ($installers.Count -ge 1) {
+          $installerDest = Join-Path $releaseDir "ProxyBridge-Setup-${tag}-x64.exe"
+          Copy-Item -LiteralPath $installers[0].FullName -Destination $installerDest -Force
+          $assets += $installerDest
+        }
+
+        # 3. SHA256SUMS.txt
+        $checksumPath = Join-Path $releaseDir 'SHA256SUMS.txt'
+        $checksumLines = foreach ($asset in $assets) {
+          $hash = (Get-FileHash -LiteralPath $asset -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $(Split-Path -Leaf $asset)"
+        }
+        $checksumLines | Set-Content -LiteralPath $checksumPath -Encoding utf8NoBOM
+        $assets += $checksumPath
+
+        $PSNativeCommandUseErrorActionPreference = $false
+        gh release view $tag --json tagName *> $null
+        $releaseExists = ($LASTEXITCODE -eq 0)
+        $PSNativeCommandUseErrorActionPreference = $true
+
+        if ($releaseExists) {
+          gh release upload $tag @assets --clobber
+        } else {
+          $createArgs = @('release', 'create', $tag) + $assets + @(
+            '--target', $env:GITHUB_SHA,
+            '--title', $tag,
+            '--generate-notes'
+          )
+          if ($env:IS_PRERELEASE -eq 'true') {
+            $createArgs += '--prerelease'
+          }
+          if ($env:IS_DRAFT -eq 'true') {
+            $createArgs += '--draft'
+          }
+          gh @createArgs
+        }
 
     - name: List output files
       run: |
