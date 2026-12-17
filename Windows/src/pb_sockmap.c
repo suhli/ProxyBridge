@@ -74,22 +74,35 @@ BOOL sockmap_start(void)
     return TRUE;
 }
 
-void sockmap_stop(void)
+void sockmap_shutdown(void)
 {
     if (g_sock_handle != INVALID_HANDLE_VALUE)
-    {
         WinDivertShutdown(g_sock_handle, WINDIVERT_SHUTDOWN_BOTH);
-        WinDivertClose(g_sock_handle);
-        g_sock_handle = INVALID_HANDLE_VALUE;
-    }
+}
+
+BOOL sockmap_stop(void)
+{
+    sockmap_shutdown();
     if (g_sock_thread != NULL)
     {
-        WaitForSingleObject(g_sock_thread, 2000);
+        DWORD wr = WaitForSingleObject(g_sock_thread, g_pb_stop_sockmap_wait_ms);
+        if (wr != WAIT_OBJECT_0)
+        {
+            log_message("[LIFECYCLE] Stop: sockmap_thread did not exit within %lu ms (wait=%lu)",
+                        (unsigned long)g_pb_stop_sockmap_wait_ms, (unsigned long)wr);
+            return FALSE;
+        }
         CloseHandle(g_sock_thread);
         g_sock_thread = NULL;
         log_message("Process lookup: %ld connections resolved via socket events, %ld via table scan",
                     g_sock_hits, g_sock_scans);
     }
+    if (g_sock_handle != INVALID_HANDLE_VALUE)
+    {
+        WinDivertClose(g_sock_handle);
+        g_sock_handle = INVALID_HANDLE_VALUE;
+    }
+    return TRUE;
 }
 
 // PID that connect()ed from this local port in the last SOCKMAP_FRESH_MS, or 0 (use the table).

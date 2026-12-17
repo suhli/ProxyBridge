@@ -97,7 +97,7 @@ void configure_tcp_socket(SOCKET sock, int bufsize, DWORD timeout)
 // so one dead/unreachable proxy config would freeze the whole relay (and delay real
 // packets) while it waits. This does a non-blocking connect + select so a dead proxy
 // fails in `timeout_ms` instead. Returns 0 on success, SOCKET_ERROR otherwise.
-int connect_with_timeout(SOCKET s, const struct sockaddr *addr, int addrlen, int timeout_ms)
+int connect_with_timeout_cancel(SOCKET s, const struct sockaddr *addr, int addrlen, int timeout_ms, volatile BOOL *keep_running)
 {
     u_long nonblock = 1;
     ioctlsocket(s, FIONBIO, &nonblock);
@@ -111,22 +111,33 @@ int connect_with_timeout(SOCKET s, const struct sockaddr *addr, int addrlen, int
         }
         else
         {
-            fd_set wfds, efds;
-            FD_ZERO(&wfds); FD_SET(s, &wfds);
-            FD_ZERO(&efds); FD_SET(s, &efds);
-            struct timeval tv = { timeout_ms / 1000, (timeout_ms % 1000) * 1000 };
-            int sel = select(0, NULL, &wfds, &efds, &tv);
-            if (sel <= 0 || FD_ISSET(s, &efds))
+            ULONGLONG deadline = GetTickCount64() + (timeout_ms > 0 ? (ULONGLONG)timeout_ms : 0);
+            result = SOCKET_ERROR;
+            for (;;)
             {
-                result = SOCKET_ERROR;   // timed out or connect failed
-            }
-            else
-            {
-                int so_err = 0;
-                int errlen = sizeof(so_err);
-                getsockopt(s, SOL_SOCKET, SO_ERROR, (char*)&so_err, &errlen);
-                if (so_err != 0)
-                    result = SOCKET_ERROR;
+                if (keep_running != NULL && !(*keep_running))
+                    break;
+                ULONGLONG now = GetTickCount64();
+                if (now >= deadline)
+                    break;
+                ULONGLONG rem = deadline - now;
+                DWORD slice = rem > 100 ? 100 : (DWORD)rem;
+                fd_set wfds, efds;
+                FD_ZERO(&wfds); FD_SET(s, &wfds);
+                FD_ZERO(&efds); FD_SET(s, &efds);
+                struct timeval tv = { (long)(slice / 1000), (long)((slice % 1000) * 1000) };
+                int sel = select(0, NULL, &wfds, &efds, &tv);
+                if (sel < 0 || (sel > 0 && FD_ISSET(s, &efds)))
+                    break;
+                if (sel > 0 && FD_ISSET(s, &wfds))
+                {
+                    int so_err = 0;
+                    int errlen = sizeof(so_err);
+                    getsockopt(s, SOL_SOCKET, SO_ERROR, (char*)&so_err, &errlen);
+                    if (so_err == 0)
+                        result = 0;
+                    break;
+                }
             }
         }
     }
@@ -134,6 +145,11 @@ int connect_with_timeout(SOCKET s, const struct sockaddr *addr, int addrlen, int
     u_long blocking = 0;
     ioctlsocket(s, FIONBIO, &blocking);   // restore blocking for the handshake reads
     return result;
+}
+
+int connect_with_timeout(SOCKET s, const struct sockaddr *addr, int addrlen, int timeout_ms)
+{
+    return connect_with_timeout_cancel(s, addr, addrlen, timeout_ms, NULL);
 }
 
 void configure_udp_socket(SOCKET sock, int bufsize, DWORD timeout)

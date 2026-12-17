@@ -20,6 +20,7 @@
     test_proxy_protocols SOCKS5 and HTTP CONNECT handshakes against a scripted fake proxy
     test_udp            the UDP relay (#182): header in/out of datagrams, own association per socket, fake proxy
     test_abi_verge      Clash Verge Rev C ABI contract (struct sizes/offsets, dynamic DLL load/unload, 26 exports)
+    test_lifecycle      engine lifecycle state machine (Stop timeout, retry, rollback, IOCP/UDP drain, concurrency)
     test_cli            the command-line client's host-list helpers
     test_gui_misc       updater version logic, EN/ZH string table, log filters, log store, conversions
     test_rules_ui       the Proxy Rules window (search, row mapping, keyboard)           [needs a desktop]
@@ -101,6 +102,7 @@ $tests = @(
     @{ n='test_proxy_protocols'; src=@('tests\test_proxy_protocols.c') + $core;             cl=$clCore;  link=$lnCore; ui=$false },
     @{ n='test_udp';             src=@('tests\test_udp.c') + $core;                        cl=$clCore;  link=$lnCore; ui=$false },
     @{ n='test_abi_verge';       src=@('tests\test_abi_verge.c');                          cl="$clUni /std:c11"; link=''; ui=$false },
+    @{ n='test_lifecycle';       src=@('tests\test_lifecycle.c') + $core;                  cl=$clCore;  link=$lnCore; ui=$false },
     @{ n='test_cli';             src=@('tests\test_cli.c');                                 cl="$clPlain /D_WINSOCK_DEPRECATED_NO_WARNINGS /D_WIN32_WINNT=0x0601"; link='winhttp.lib shell32.lib advapi32.lib'; ui=$false },
     @{ n='test_gui_misc';        src=@('tests\test_gui_misc.c', $prof);                     cl=$clUni;   link=$lnGui;  ui=$false },
     @{ n='test_rules_ui';        src=@('tests\test_rules_ui.c', $prof, $res);               cl=$clUni;   link=$lnGui;  ui=$true },

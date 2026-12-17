@@ -316,7 +316,7 @@ static DWORD WINAPI connection_handler_impl(LPVOID arg)
     socks_addr.sin_addr.s_addr = proxy_ip;
     socks_addr.sin_port = htons(proxy->port);
 
-    if (connect(socks_sock, (struct sockaddr *)&socks_addr, sizeof(socks_addr)) == SOCKET_ERROR)
+    if (connect_with_timeout_cancel(socks_sock, (struct sockaddr *)&socks_addr, sizeof(socks_addr), 30000, &running) == SOCKET_ERROR)
     {
         log_message("[RELAY] Failed to connect to proxy %s:%d (%d)", proxy->host, proxy->port, WSAGetLastError());
         closesocket(client_sock);
@@ -735,22 +735,70 @@ BOOL relay_pool_start(void)
     return TRUE;
 }
 
-void relay_pool_stop(void)
+BOOL relay_pool_stop(void)
 {
-    if (g_iocp == NULL) return;
-    EnterCriticalSection(&g_relay_lock);
-    for (RELAY_CONN *rc = g_relay_head; rc != NULL; rc = rc->next) relay_abort(rc);
-    LeaveCriticalSection(&g_relay_lock);
-    for (int i = 0; i < 300 && g_active_relays > 0; i++) Sleep(10);    // let the workers drain the aborted relays
-    for (int i = 0; i < g_relay_nworkers; i++) PostQueuedCompletionStatus(g_iocp, 0, 0, NULL);
-    WaitForMultipleObjects(g_relay_nworkers, g_relay_workers, TRUE, 3000);
-    for (int i = 0; i < g_relay_nworkers; i++) CloseHandle(g_relay_workers[i]);
-    g_relay_nworkers = 0;
-    CloseHandle(g_iocp);
-    g_iocp = NULL;
-    EnterCriticalSection(&g_relay_lock);
-    while (g_relay_pool_n > 0) free(g_relay_pool[--g_relay_pool_n]);
-    LeaveCriticalSection(&g_relay_lock);
+    if (g_iocp == NULL && g_relay_nworkers == 0 && g_active_relays == 0) return TRUE;
+    if (g_relay_lock_ready)
+    {
+        EnterCriticalSection(&g_relay_lock);
+        for (RELAY_CONN *rc = g_relay_head; rc != NULL; rc = rc->next) relay_abort(rc);
+        LeaveCriticalSection(&g_relay_lock);
+    }
+
+    ULONGLONG deadline = GetTickCount64() + g_pb_stop_relay_wait_ms;
+    while (g_active_relays > 0 && GetTickCount64() < deadline) Sleep(10);
+    if (g_active_relays > 0)
+    {
+        log_message("[LIFECYCLE] Stop: %ld IOCP relay(s) still active after %lu ms",
+                    (long)g_active_relays, (unsigned long)g_pb_stop_relay_wait_ms);
+        return FALSE;
+    }
+
+    // Do not tear down IOCP workers while connection_handler threads could still call relay_start().
+    if (g_handler_threads > 0)
+        return FALSE;
+
+    if (g_iocp != NULL && g_relay_nworkers > 0)
+    {
+        for (int i = 0; i < g_relay_nworkers; i++)
+            PostQueuedCompletionStatus(g_iocp, 0, 0, NULL);
+
+        int remaining = 0;
+        ULONGLONG w_deadline = GetTickCount64() + g_pb_stop_relay_wait_ms;
+        for (int i = 0; i < g_relay_nworkers; i++)
+        {
+            ULONGLONG now = GetTickCount64();
+            DWORD rem = now < w_deadline ? (DWORD)(w_deadline - now) : 0;
+            if (WaitForSingleObject(g_relay_workers[i], rem) == WAIT_OBJECT_0)
+            {
+                CloseHandle(g_relay_workers[i]);
+            }
+            else
+            {
+                g_relay_workers[remaining++] = g_relay_workers[i];
+            }
+        }
+        g_relay_nworkers = remaining;
+        if (g_relay_nworkers > 0)
+        {
+            log_message("[LIFECYCLE] Stop: %d IOCP relay worker(s) did not exit within %lu ms",
+                        g_relay_nworkers, (unsigned long)g_pb_stop_relay_wait_ms);
+            return FALSE;
+        }
+    }
+
+    if (g_iocp != NULL)
+    {
+        CloseHandle(g_iocp);
+        g_iocp = NULL;
+    }
+    if (g_relay_lock_ready)
+    {
+        EnterCriticalSection(&g_relay_lock);
+        while (g_relay_pool_n > 0) free(g_relay_pool[--g_relay_pool_n]);
+        LeaveCriticalSection(&g_relay_lock);
+    }
+    return TRUE;
 }
 
 // Takes over both (already handshaken) sockets. Returns FALSE if the pool is unavailable; the
