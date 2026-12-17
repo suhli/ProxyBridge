@@ -134,6 +134,7 @@ typedef struct {
     SOCKET from_socket;
     SOCKET to_socket;
     DWORD  pid;
+    UINT64 stats_token;
 } TRANSFER_CONFIG;
 
 // Two-thread bidirectional relay: each direction runs in its own thread so
@@ -143,6 +144,7 @@ typedef struct {
     SOCKET sock_proxy;    // proxy-side socket
     volatile LONG refs;   // ref-count; last thread out closes both sockets
     DWORD  pid;
+    UINT64 stats_token;
 } RELAY_PAIR;
 
 typedef struct {
@@ -441,7 +443,7 @@ DWORD WINAPI transfer_handler(LPVOID arg);
 BOOL relay_pool_start(void);                       // IOCP relay pool (pb_relay.c)
 BOOL relay_pool_stop(void);
 // What the live connections view shows about a relayed TCP connection (copied into the relay record).
-typedef struct { DWORD pid; UINT32 proxy_id; UINT32 rule_id; UINT16 port; BOOL v6; UINT8 dest[16]; } FLOW_META;
+typedef struct { DWORD pid; UINT32 proxy_id; UINT32 rule_id; UINT16 port; BOOL v6; UINT8 dest[16]; UINT64 stats_token; BOOL stats_opened; } FLOW_META;
 BOOL relay_start(SOCKET client, SOCKET proxy, const FLOW_META *meta);
 UINT32 relay_flows_snapshot(PB_FLOW *out, UINT32 max);   // live proxied TCP connections, newest first; raw fields only
 extern volatile LONG g_active_relays;

@@ -35,6 +35,7 @@ typedef struct UDP_SESSION {
     UDP_ASSOC a;                     // own association; a.udp == INVALID_SOCKET: rides the shared one
     UINT8 last[22];                  // shared only: header of the last datagram sent, to match the replies
     ULONGLONG seen;
+    UINT64 stats_token;
     BOOL stats_opened;
     BOOL dead;
     struct UDP_SESSION *next, *rnext;   // rnext: the list of sessions on a shared association
@@ -247,7 +248,7 @@ static void sess_close(UDP_SESSION *s)
     if (s->stats_opened)
     {
         s->stats_opened = FALSE;
-        pid_stats_conn_close(s->pid);
+        pid_stats_conn_close_tok(s->pid, s->stats_token);
     }
     s->dead = TRUE;
     s->next = g_dead; g_dead = s;    // freed when the poll set is rebuilt: it may still have entries in this round
@@ -280,7 +281,7 @@ static UDP_SESSION *sess_new(UINT16 port, BOOL v6, const PROXY_CONFIG *c, DWORD 
     UDP_SESSION **b = sess_bucket(port, v6);
     s->next = *b; *b = s;
     s->stats_opened = TRUE;
-    pid_stats_conn_open(s->pid);
+    pid_stats_conn_open_ex(s->pid, &s->stats_token);
     g_dirty = TRUE;
     return s;
 }
@@ -342,7 +343,7 @@ static void from_app(BOOL v6, UINT16 port, UINT8 *buf, int n)
     if (sent == n && n > h)
     {
         udp_flow_acct(s->port, s->v6, s->flow_id, (UINT32)(n - h), 0);
-        pid_stats_add_bytes(s->pid, (uint64_t)(n - h), 0);
+        pid_stats_add_bytes_tok(s->pid, s->stats_token, (uint64_t)(n - h), 0);
     }
 }
 
@@ -382,7 +383,7 @@ static void to_app(UDP_SESSION *s, UINT8 *buf, int n)
     if (sent == n && n > h)
     {
         udp_flow_acct(s->port, s->v6, s->flow_id, 0, (UINT32)(n - h));
-        pid_stats_add_bytes(s->pid, 0, (uint64_t)(n - h));
+        pid_stats_add_bytes_tok(s->pid, s->stats_token, 0, (uint64_t)(n - h));
     }
 }
 

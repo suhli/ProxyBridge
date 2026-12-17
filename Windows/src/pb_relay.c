@@ -323,7 +323,10 @@ static DWORD WINAPI connection_handler_impl(LPVOID arg)
         }
     }
 
-    pid_stats_record_rtt(meta.pid, rtt_t0);
+    meta.stats_token = 0;
+    meta.stats_opened = TRUE;
+    pid_stats_conn_open_ex(meta.pid, &meta.stats_token);
+    pid_stats_record_rtt_tok(meta.pid, meta.stats_token, rtt_t0);
     // Disable timeout for data transfer phase
     DWORD zero_timeout = 0;
     setsockopt(socks_sock, SOL_SOCKET, SO_RCVTIMEO, (char*)&zero_timeout, sizeof(zero_timeout));
@@ -349,6 +352,7 @@ static DWORD WINAPI connection_handler_impl(LPVOID arg)
     if (transfer_config == NULL)
     {
         log_message("Memory allocation failed for transfer_config");
+        pid_stats_conn_close_tok(meta.pid, meta.stats_token);
         closesocket(client_sock);
         closesocket(socks_sock);
         return 0;
@@ -357,11 +361,11 @@ static DWORD WINAPI connection_handler_impl(LPVOID arg)
     transfer_config->from_socket = client_sock;
     transfer_config->to_socket = socks_sock;
     transfer_config->pid = meta.pid;
+    transfer_config->stats_token = meta.stats_token;
 
-    pid_stats_conn_open(meta.pid);
     // both transfer in current thread
     transfer_handler((LPVOID)transfer_config);
-    pid_stats_conn_close(meta.pid);
+    pid_stats_conn_close_tok(meta.pid, meta.stats_token);
 
     // Sockets already closed in transfer_handler!
 
@@ -392,7 +396,7 @@ DWORD WINAPI one_way_relay(LPVOID arg)
         {
             if (send_all(to, buf, len) == SOCKET_ERROR)
                 break;
-            pid_stats_add_bytes(pair->pid, upload ? (uint64_t)len : 0, upload ? 0 : (uint64_t)len);
+            pid_stats_add_bytes_tok(pair->pid, pair->stats_token, upload ? (uint64_t)len : 0, upload ? 0 : (uint64_t)len);
         }
         free(buf);
     }
@@ -424,6 +428,7 @@ DWORD WINAPI transfer_handler(LPVOID arg)
     SOCKET sock_client = config->from_socket;
     SOCKET sock_proxy  = config->to_socket;
     DWORD  pid         = config->pid;
+    UINT64 stats_token = config->stats_token;
     free(config);
 
     RELAY_PAIR *pair = (RELAY_PAIR *)malloc(sizeof(RELAY_PAIR));
@@ -437,6 +442,7 @@ DWORD WINAPI transfer_handler(LPVOID arg)
     pair->sock_proxy  = sock_proxy;
     pair->refs        = 2;
     pair->pid         = pid;
+    pair->stats_token = stats_token;
 
     // Upload: client 鈫?proxy  (dedicated thread - may block on slow proxy send)
     ONE_WAY_CONFIG *up = (ONE_WAY_CONFIG *)malloc(sizeof(ONE_WAY_CONFIG));
@@ -575,7 +581,7 @@ static void relay_release(RELAY_CONN *rc)
     closesocket(rc->s[1]);
     relay_buf_put(rc->dir[0].buf);
     relay_buf_put(rc->dir[1].buf);
-    pid_stats_conn_close(rc->meta.pid);
+    pid_stats_conn_close_tok(rc->meta.pid, rc->meta.stats_token);
     free(rc);
     InterlockedDecrement(&g_active_relays);
 }
@@ -647,7 +653,7 @@ static DWORD WINAPI relay_worker(LPVOID arg)
         default:                                       // RS_SEND
             if (n == 0) { relay_dir_end(d); continue; }
             InterlockedExchangeAdd64(&d->bytes, (LONG64)n);
-            pid_stats_add_bytes(d->rc->meta.pid, d == &d->rc->dir[0] ? (uint64_t)n : 0, d == &d->rc->dir[1] ? (uint64_t)n : 0);
+            pid_stats_add_bytes_tok(d->rc->meta.pid, d->rc->meta.stats_token, d == &d->rc->dir[0] ? (uint64_t)n : 0, d == &d->rc->dir[1] ? (uint64_t)n : 0);
             d->off += n;
             if (d->off < d->len) posted = relay_post_send(d);
             else if (d->len < RELAY_BUF_SIZE / 4) posted = relay_post_wait(d);   // lightly used: drop the buffer
@@ -768,7 +774,11 @@ BOOL relay_start(SOCKET client, SOCKET proxy, const FLOW_META *meta)
     g_relay_head = rc;
     LeaveCriticalSection(&g_relay_lock);
     InterlockedIncrement(&g_active_relays);
-    pid_stats_conn_open(rc->meta.pid);
+    if (!rc->meta.stats_opened)
+    {
+        rc->meta.stats_opened = TRUE;
+        pid_stats_conn_open_ex(rc->meta.pid, &rc->meta.stats_token);
+    }
 
     // Both directions start idle (no buffers); the first byte or close wakes them.
     if (!relay_post_wait(&rc->dir[0])) relay_dir_end(&rc->dir[0]);

@@ -64,6 +64,60 @@ static void test_pid_reuse_detection(void)
     pid_stats_conn_close(self);
 }
 
+static void test_pid_reuse_with_active_session(void)
+{
+    pid_stats_reset();
+    DWORD self = GetCurrentProcessId();
+    UINT64 tok1 = 0, tok2 = 0;
+
+    /* Old process instance P1 opens a session and transfers traffic, still ACTIVE (not closed yet) */
+    pid_stats_conn_open_ex(self, &tok1);
+    CHECK(tok1 != 0);
+    pid_stats_add_bytes_tok(self, tok1, 9000, 8000);
+
+    /* Simulate Windows PID reuse: P1 exited (different create_time) while its proxy relay is still draining */
+    AcquireSRWLockExclusive(&g_pid_stats_lock);
+    PidStatsSlot *s1 = pid_stats_find_locked(self);
+    CHECK(s1 != NULL && s1->create_time != 0 && s1->active_conns == 1);
+    if (s1) s1->create_time ^= 0x55AA55AAull;
+    ReleaseSRWLockExclusive(&g_pid_stats_lock);
+
+    /* New process instance P2 opens a session under the reused numeric PID */
+    pid_stats_conn_open_ex(self, &tok2);
+    CHECK(tok2 != 0 && tok2 != tok1);
+
+    /* Snapshot MUST show only P2 (zero duplicate PIDs) with clean fresh counters */
+    PidStatsSnapshot snap;
+    PidTrafficEntry e = {0};
+    CHECK(ProxyBridge_GetPidStats(&snap));
+    int self_rows = 0;
+    for (uint32_t i = 0; i < snap.count; i++) if (snap.entries[i].pid == self) self_rows++;
+    CHECK(self_rows == 1);
+    CHECK(find_stat(&snap, self, &e) && e.tx_bytes == 0 && e.rx_bytes == 0 && e.rtt_ms == 0 && e.active_conns == 1);
+
+    /* Stale P1 session delivers late bytes, RTT, and close using tok1 -> MUST NOT pollute P2! */
+    LARGE_INTEGER t0 = pid_stats_now();
+    Sleep(2);
+    pid_stats_add_bytes_tok(self, tok1, 7777, 8888);
+    pid_stats_record_rtt_tok(self, tok1, t0);
+    pid_stats_conn_close_tok(self, tok1);
+
+    CHECK(ProxyBridge_GetPidStats(&snap) && find_stat(&snap, self, &e));
+    CHECK(e.tx_bytes == 0 && e.rx_bytes == 0 && e.rtt_ms == 0 && e.active_conns == 1);
+
+    /* Verify P1's retired slot drained to active_conns == 0 so it can be reclaimed immediately */
+    AcquireSRWLockShared(&g_pid_stats_lock);
+    PidStatsSlot *s1_after = pid_stats_find_by_token_locked(self, tok1);
+    CHECK(s1_after != NULL && s1_after->retired == 1 && s1_after->active_conns == 0);
+    ReleaseSRWLockShared(&g_pid_stats_lock);
+
+    /* P2's own traffic and close work accurately */
+    pid_stats_add_bytes_tok(self, tok2, 111, 222);
+    pid_stats_conn_close_tok(self, tok2);
+    CHECK(ProxyBridge_GetPidStats(&snap) && find_stat(&snap, self, &e));
+    CHECK(e.tx_bytes == 111 && e.rx_bytes == 222 && e.rtt_ms == 0 && e.active_conns == 0);
+}
+
 static void test_table_full_eviction(void)
 {
     pid_stats_reset();
@@ -115,11 +169,13 @@ static void test_tcp_fallback_transfer_stats(void)
 
     TRANSFER_CONFIG *tc = (TRANSFER_CONFIG *)malloc(sizeof(TRANSFER_CONFIG));
     CHECK(tc != NULL);
+    UINT64 tok = 0;
+    pid_stats_conn_open_ex(44444, &tok);
     tc->from_socket = srv_app;
     tc->to_socket   = srv_prx;
     tc->pid         = 44444;
+    tc->stats_token = tok;
 
-    pid_stats_conn_open(44444);
     HANDLE th = CreateThread(NULL, 0, transfer_handler, tc, 0, NULL);
     CHECK(th != NULL);
 
@@ -134,7 +190,7 @@ static void test_tcp_fallback_transfer_stats(void)
     shutdown(prx_end, SD_BOTH);
     CHECK(WaitForSingleObject(th, 5000) == WAIT_OBJECT_0);
     CloseHandle(th);
-    pid_stats_conn_close(44444);
+    pid_stats_conn_close_tok(44444, tok);
 
     PidStatsSnapshot snap;
     PidTrafficEntry e = {0};
@@ -234,6 +290,7 @@ int main(void)
     WSADATA wsa; WSAStartup(MAKEWORD(2, 2), &wsa);
     test_basic_and_underflow();
     test_pid_reuse_detection();
+    test_pid_reuse_with_active_session();
     test_table_full_eviction();
     test_tcp_fallback_transfer_stats();
     test_concurrency_stress();
