@@ -97,13 +97,13 @@ int main(void)
       CHECK(get_connection_full_x(60001, TRUE, &xd, &xp, &cfg, &pid, &rule, 300));
       UINT8 dd6[16]; CHECK(get_connection_full_v6_x(60003, TRUE, dd6, &xp, &cfg, &pid, &rule, 77) && pid == 3333);
       UINT32 c6 = 0, r6 = 0; DWORD p6 = 0; UINT64 fid6 = 0; UINT8 app6[16];                    /* proxy -> app on IPv6 */
-      CHECK(udp_flow_get(60003, TRUE, 0, 5000, &c6, &p6, &r6, NULL, &fid6, app6) && c6 == 6 && p6 == 3333 && r6 == 33 && fid6 > 0 && memcmp(app6, s6, 16) == 0);
+      CHECK(udp_flow_get(60003, TRUE, 0, 5000, &c6, &p6, &r6, NULL, &fid6, NULL, NULL, app6) && c6 == 6 && p6 == 3333 && r6 == 33 && fid6 > 0 && memcmp(app6, s6, 16) == 0);
       UINT8 app4[16] = {0};                                                                    /* the relay's lookup: proxy, owner, rule, flow_id, app address */
       UINT32 r4 = 0; UINT64 fid4 = 0;
-      CHECK(udp_flow_get(60001, FALSE, 0, 0, &cfg, &pid, &r4, NULL, &fid4, app4) && cfg == 5 && pid == 1111 && r4 == 31 && fid4 > 0 && memcmp(app4, &lanA, 4) == 0);
+      CHECK(udp_flow_get(60001, FALSE, 0, 0, &cfg, &pid, &r4, NULL, &fid4, NULL, NULL, app4) && cfg == 5 && pid == 1111 && r4 == 31 && fid4 > 0 && memcmp(app4, &lanA, 4) == 0);
       CHECK(!udp_flow_acct(60001, FALSE, fid4 + 999, 0, 1234));                                /* mismatched flow_id must NOT pollute bytes */
-      CHECK(!udp_flow_get(60002, FALSE, 0, 0, NULL, NULL, NULL, NULL, NULL, NULL));                  /* a TCP flow on that port is not a UDP flow */
-      CHECK(!udp_flow_get(60001, TRUE, 0, 0, NULL, NULL, NULL, NULL, NULL, NULL));                   /* nor is the IPv4 flow an IPv6 one */
+      CHECK(!udp_flow_get(60002, FALSE, 0, 0, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL)); /* a TCP flow on that port is not a UDP flow */
+      CHECK(!udp_flow_get(60001, TRUE, 0, 0, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL));  /* nor is the IPv4 flow an IPv6 one */
       CHECK(udp_flows_snapshot(f, PB_FLOWS_MAX) == 2);
       for (int i = 0; i < 2; i++)
       {
@@ -126,6 +126,71 @@ int main(void)
       ReleaseSRWLockExclusive(&lock);
       CHECK(udp_flows_snapshot(f, 4) == 0);
       remove_connection(60010, TRUE, FALSE); }
+
+    /* ---- Round 2: UDP socket lifecycle (BIND/CLOSE/EndpointId), retarget rule re-eval, local IP change, DIRECT cache invalidation ---- */
+    {
+        sockmap_udp_reset();
+        sockmap_udp_set_test_mode(TRUE);
+        UINT32 srcA = inet_addr("192.168.1.10");
+        UINT32 srcB = inet_addr("192.168.1.20");
+        UINT32 dst1 = inet_addr("1.1.1.1");
+        UINT32 dst2 = inet_addr("8.8.8.8");
+        UINT8  ipA[16] = {0}, ipB[16] = {0};
+        memcpy(ipA, &srcA, 4); memcpy(ipB, &srcB, 4);
+
+        /* 1. Socket BIND -> lookup -> conntrack -> fast-path HIT -> retarget returns FALSE (forces rule re-eval!) */
+        sockmap_process_udp_event(WINDIVERT_EVENT_SOCKET_BIND, 1001, 4100, FALSE, ipA, 55100);
+        DWORD lp = 0; UINT64 ep = 0; LONG sg = 0;
+        CHECK(sockmap_udp_lookup(55100, FALSE, ipA, &lp, &ep, &sg) && lp == 4100 && ep == 1001 && sg != 0);
+        add_connection(55100, TRUE, srcA, dst1, 443, 5, 4100, 10);
+        UINT64 fid1 = 0, ep1 = 0; LONG sg1 = 0;
+        CHECK(udp_flow_get(55100, FALSE, 0, 0, NULL, NULL, NULL, NULL, &fid1, &ep1, &sg1, NULL) && fid1 > 0 && ep1 == 1001 && sg1 == sg);
+        CHECK(udp_flow_validate(55100, FALSE, srcA, NULL, dst1, NULL, 443));      /* same socket, same target -> fast-path HIT */
+        CHECK(!udp_flow_validate(55100, FALSE, srcA, NULL, dst2, NULL, 53));      /* retarget -> MUST return FALSE so rules re-evaluate! */
+
+        /* Same live socket retargeting to dst2 under the SAME proxy/rule preserves flow_id (Open NAT intact) */
+        add_connection(55100, TRUE, srcA, dst2, 53, 5, 4100, 10);
+        UINT64 fid_same = 0;
+        CHECK(udp_flow_get(55100, FALSE, 0, 0, NULL, NULL, NULL, NULL, &fid_same, NULL, NULL, NULL) && fid_same == fid1);
+        CHECK(udp_flow_validate(55100, FALSE, srcA, NULL, dst2, NULL, 53));
+
+        /* Local IP change on the same port MUST miss & evict */
+        CHECK(!udp_flow_validate(55100, FALSE, srcB, NULL, dst2, NULL, 53));
+        CHECK(!udp_flow_is_alive(55100, FALSE, fid1, 4100, 1001, ipA));
+
+        /* 2. Same PID closes socket 1001 and recreates socket 1002 on the exact same port:
+              CLOSE immediately evicts conntrack, invalidates DIRECT cache, and fails udp_flow_is_alive! */
+        add_connection(55100, TRUE, srcA, dst1, 443, 5, 4100, 10);
+        udp_direct_remember(FALSE, &srcA, &dst2, 55100, 53);
+        CHECK(udp_direct_cached(FALSE, &srcA, &dst2, 55100, 53));
+        CHECK(!udp_direct_cached(FALSE, &srcB, &dst2, 55100, 53));               /* different local IP misses DIRECT cache */
+        CHECK(udp_flow_get(55100, FALSE, 0, 0, NULL, NULL, NULL, NULL, &fid1, &ep1, &sg1, NULL));
+        CHECK(udp_flow_is_alive(55100, FALSE, fid1, 4100, 1001, ipA));
+
+        sockmap_process_udp_event(WINDIVERT_EVENT_SOCKET_CLOSE, 1001, 4100, FALSE, ipA, 55100);
+        CHECK(!udp_flow_is_alive(55100, FALSE, fid1, 4100, 1001, ipA));          /* evicted on CLOSE */
+        CHECK(!sockmap_udp_is_valid(55100, FALSE, ipA, 4100, 1001, sg1));        /* EndpointId 1001 gone */
+        CHECK(!udp_direct_cached(FALSE, &srcA, &dst2, 55100, 53));               /* DIRECT cache invalidated on CLOSE */
+
+        /* New socket 1002 (even same PID 4100!) binds 55100 -> gets new EndpointId & new sock_gen */
+        sockmap_process_udp_event(WINDIVERT_EVENT_SOCKET_BIND, 1002, 4100, FALSE, ipA, 55100);
+        CHECK(!sockmap_udp_is_valid(55100, FALSE, ipA, 4100, 1001, sg1));        /* old EndpointId still invalid */
+        CHECK(sockmap_udp_lookup(55100, FALSE, ipA, &lp, &ep, &sg) && ep == 1002 && sg != sg1);
+
+        /* 3. IPv6 DIRECT cache & socket CLOSE invalidation */
+        UINT8 s6a[16] = {0xfe,0x80,0,0,0,0,0,0,0,0,0,0,0,0,0,1};
+        UINT8 s6b[16] = {0xfe,0x80,0,0,0,0,0,0,0,0,0,0,0,0,0,2};
+        UINT8 d6a[16] = {0x26,0x06,0x47,0,0,0,0,0,0,0,0,0,0,0,0x11,0x11};
+        sockmap_process_udp_event(WINDIVERT_EVENT_SOCKET_BIND, 2001, 4200, TRUE, s6a, 55200);
+        udp_direct_remember(TRUE, s6a, d6a, 55200, 443);
+        CHECK(udp_direct_cached(TRUE, s6a, d6a, 55200, 443));
+        CHECK(!udp_direct_cached(TRUE, s6b, d6a, 55200, 443));                   /* IPv6 local IP change misses */
+        sockmap_process_udp_event(WINDIVERT_EVENT_SOCKET_CLOSE, 2001, 4200, TRUE, s6a, 55200);
+        CHECK(!udp_direct_cached(TRUE, s6a, d6a, 55200, 443));                   /* IPv6 CLOSE invalidates DIRECT cache */
+
+        sockmap_udp_reset();
+        sockmap_udp_set_test_mode(FALSE);
+    }
 
     return pbtest_done("test_conntrack");
 }

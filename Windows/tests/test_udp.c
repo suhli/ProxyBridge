@@ -95,12 +95,22 @@ static BOOL wait_assoc(int n) { for (int i = 0; i < 100 && g_assoc_n < n; i++) S
 /* One datagram on any association: which one, from where. */
 static int fake_recv(char* buf, int* len, struct sockaddr_in* from)
 {
-    fd_set r; FD_ZERO(&r);
-    for (int i = 0; i < g_assoc_n; i++) FD_SET(g_udp[i], &r);
-    struct timeval tv = { 2, 0 };
-    if (select(0, &r, NULL, NULL, &tv) <= 0) return -1;
-    for (int i = 0; i < g_assoc_n; i++)
-        if (FD_ISSET(g_udp[i], &r)) { int fl = sizeof *from; *len = recvfrom(g_udp[i], buf, 2048, 0, (struct sockaddr*)from, &fl); return i; }
+    for (int tries = 0; tries < 8; tries++)
+    {
+        fd_set r; FD_ZERO(&r);
+        for (int i = 0; i < g_assoc_n; i++) FD_SET(g_udp[i], &r);
+        struct timeval tv = { 2, 0 };
+        if (select(0, &r, NULL, NULL, &tv) <= 0) return -1;
+        for (int i = 0; i < g_assoc_n; i++)
+        {
+            if (FD_ISSET(g_udp[i], &r))
+            {
+                int fl = sizeof *from;
+                int got = recvfrom(g_udp[i], buf, 2048, 0, (struct sockaddr*)from, &fl);
+                if (got > 0) { *len = got; return i; }
+            }
+        }
+    }
     return -1;
 }
 
@@ -606,6 +616,143 @@ static void test_relay_app_mode_assoc_fail_and_restart(void)
     g_application_mode = FALSE;
 }
 
+static void test_relay_socket_close_port_reuse_before_send(void)
+{
+    /* Critical Round-2 scenario:
+       1. Socket S1 binds port P (EndpointId 9001, PID 61001, rule 401) and exchanges UDP via dedicated assoc1.
+       2. S1 closes -> SOCKET_CLOSE(9001) fires -> brand-new socket S2 binds the EXACT SAME port P
+          (EndpointId 9002, PID 61002) and has NOT sent any packet yet!
+       3. Late reply arrives on assoc1 -> MUST be dropped (S2 receives NOTHING, rule 401 active -> 0,
+          rule 401 received unchanged, assoc1 closed!).
+       4. Same-PID socket close & recreate on port P (9002 -> 9003, same PID 61002) rotates to a fresh
+          dedicated association; late reply on 9002's old assoc is NEVER delivered to 9003! */
+    g_application_mode = TRUE;
+    g_assoc_n = 0;
+    g_udp_max_sessions = 16;
+    g_udp_session_idle_ms = 60000;
+    sockmap_udp_reset();
+    sockmap_udp_set_test_mode(TRUE);
+    pick_free_udp_relay_port();
+
+    g_listener = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in la = {0}; int ll = sizeof la;
+    la.sin_family = AF_INET; la.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    bind(g_listener, (struct sockaddr*)&la, sizeof la); getsockname(g_listener, (struct sockaddr*)&la, &ll); listen(g_listener, 16);
+    g_max_accept = 12;
+    HANDLE fp = CreateThread(NULL, 0, fake_proxy, NULL, 0, NULL);
+
+    UINT32 cfg = ProxyBridge_AddProxyConfig(PROXY_TYPE_SOCKS5, "127.0.0.1", ntohs(la.sin_port), "", "", FALSE);
+    const PB_APPLICATION_RULE rules[] = {
+        { 401, RULE_ACTION_PROXY, "sock1.exe", "*", "*", "*", RULE_PROTOCOL_UDP },
+        { 402, RULE_ACTION_PROXY, "sock2.exe", "*", "*", "*", RULE_PROTOCOL_UDP },
+    };
+    CHECK(ProxyBridge_ReplaceApplicationRules(rules, 2));
+
+    running = TRUE;
+    HANDLE relay = CreateThread(NULL, 0, udp_relay_server, NULL, 0, NULL);
+    CHECK(wait_assoc(3));
+
+    UINT32 lb4 = htonl(INADDR_LOOPBACK);
+    UINT8 lb4_b[16] = {0}; memcpy(lb4_b, &lb4, 4);
+    UINT32 peer = inet_addr("10.8.8.8");
+
+    /* Bind real socket S1 on ephemeral loopback port P */
+    SOCKET S1 = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    struct sockaddr_in sa = {0}; int sal = sizeof sa;
+    sa.sin_family = AF_INET; sa.sin_addr.s_addr = lb4; sa.sin_port = 0;
+    CHECK(bind(S1, (struct sockaddr*)&sa, sizeof sa) == 0 && getsockname(S1, (struct sockaddr*)&sa, &sal) == 0);
+    UINT16 portP = ntohs(sa.sin_port);
+
+    sockmap_process_udp_event(WINDIVERT_EVENT_SOCKET_BIND, 9001, 61001, FALSE, lb4_b, portP);
+    add_connection(portP, TRUE, lb4, peer, 5000, cfg, 61001, 401);
+    app_send(S1, "10.8.8.8", 5000, "hello");
+    char b[2048]; int n = 0; struct sockaddr_in sess1;
+    int assoc1 = fake_recv(b, &n, &sess1);
+    CHECK(assoc1 >= 0);
+    proxy_reply(assoc1, &sess1, "10.8.8.8", 5000, "world");
+    CHECK(app_got(S1, "10.8.8.8", 5000, "world", 2000));
+    {
+        UINT32 id = 401; PB_APPLICATION_STATS st = {0};
+        CHECK(ProxyBridge_GetApplicationStats(&id, &st, 1) && st.sent == 5 && st.received == 5 && st.active == 1);
+    }
+
+    /* Close S1, notify SOCKET_CLOSE(9001), bind brand-new S2 on the EXACT SAME port P WITHOUT sending anything! */
+    closesocket(S1);
+    sockmap_process_udp_event(WINDIVERT_EVENT_SOCKET_CLOSE, 9001, 61001, FALSE, lb4_b, portP);
+
+    SOCKET S2 = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    struct sockaddr_in sa2 = {0};
+    sa2.sin_family = AF_INET; sa2.sin_addr.s_addr = lb4; sa2.sin_port = htons(portP);
+    CHECK(bind(S2, (struct sockaddr*)&sa2, sizeof sa2) == 0);
+    sockmap_process_udp_event(WINDIVERT_EVENT_SOCKET_BIND, 9002, 61002, FALSE, lb4_b, portP);
+
+    /* Late reply arrives on S1's old association BEFORE S2 ever sends anything! */
+    proxy_reply(assoc1, &sess1, "10.8.8.8", 5000, "secret_for_S1");
+    CHECK(app_silent(S2));   /* S2 MUST NEVER receive S1's late reply! */
+
+    /* Verify S1's dedicated association closed (TCP control EOF) and rule 401 active dropped to 0 with unchanged rx bytes */
+    DWORD to = 1500; setsockopt(g_tcp[assoc1], SOL_SOCKET, SO_RCVTIMEO, (char*)&to, sizeof to);
+    CHECK(recv(g_tcp[assoc1], b, 1, 0) == 0);
+    {
+        UINT32 id = 401; PB_APPLICATION_STATS st = {0};
+        CHECK(ProxyBridge_GetApplicationStats(&id, &st, 1) && st.sent == 5 && st.received == 5 && st.active == 0);
+    }
+
+    /* Now S2 (PID 61002, rule 402) sends traffic -> gets its own fresh dedicated assoc2 */
+    add_connection(portP, TRUE, lb4, peer, 5000, cfg, 61002, 402);
+    app_send(S2, "10.8.8.8", 5000, "s2_hi");
+    struct sockaddr_in sess2;
+    int assoc2 = fake_recv(b, &n, &sess2);
+    CHECK(assoc2 >= 0 && assoc2 != assoc1);
+    proxy_reply(assoc2, &sess2, "10.8.8.8", 5000, "s2_ok");
+    CHECK(app_got(S2, "10.8.8.8", 5000, "s2_ok", 2000));
+
+    /* Same PID (61002) closes S2 and recreates S3 on the exact same port P -> new EndpointId 9003 */
+    closesocket(S2);
+    sockmap_process_udp_event(WINDIVERT_EVENT_SOCKET_CLOSE, 9002, 61002, FALSE, lb4_b, portP);
+    SOCKET S3 = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    CHECK(bind(S3, (struct sockaddr*)&sa2, sizeof sa2) == 0);
+    sockmap_process_udp_event(WINDIVERT_EVENT_SOCKET_BIND, 9003, 61002, FALSE, lb4_b, portP);
+    proxy_reply(assoc2, &sess2, "10.8.8.8", 5000, "late_for_S2");
+    CHECK(app_silent(S3));   /* Even same-PID recreated socket MUST NOT receive S2's late reply! */
+
+    /* S3 sends and gets fresh assoc3 */
+    add_connection(portP, TRUE, lb4, peer, 5000, cfg, 61002, 402);
+    app_send(S3, "10.8.8.8", 5000, "s3_hi");
+    struct sockaddr_in sess3;
+    int assoc3 = fake_recv(b, &n, &sess3);
+    CHECK(assoc3 >= 0 && assoc3 != assoc2 && assoc3 != assoc1);
+    proxy_reply(assoc3, &sess3, "10.8.8.8", 5000, "s3_ok");
+    CHECK(app_got(S3, "10.8.8.8", 5000, "s3_ok", 2000));
+
+    /* Concurrent rule + secondary proxy config updates during live UDP traffic (no crash/deadlock) */
+    UINT32 cfg_extra = ProxyBridge_AddProxyConfig(PROXY_TYPE_SOCKS5, "127.0.0.1", 19999, "", "", FALSE);
+    CHECK(cfg_extra > 0);
+    for (int iter = 0; iter < 10; iter++)
+    {
+        CHECK(ProxyBridge_ReplaceApplicationRules(rules, 2));
+        CHECK(ProxyBridge_EditProxyConfig(cfg_extra, PROXY_TYPE_SOCKS5, "127.0.0.1", (UINT16)(19999 + iter), "", "", FALSE));
+        app_send(S3, "10.8.8.8", 5000, "cc");
+        struct sockaddr_in s_cc; int n_cc = 0;
+        int a_cc = fake_recv(b, &n_cc, &s_cc);
+        CHECK(a_cc == assoc3 && n_cc == 12);
+    }
+    CHECK(ProxyBridge_DeleteProxyConfig(cfg_extra));
+
+    running = FALSE;
+    CHECK(WaitForSingleObject(relay, 15000) == WAIT_OBJECT_0);
+    closesocket(S3);
+    WaitForSingleObject(fp, 2000);
+    for (int i = 0; i < g_assoc_n; i++) { closesocket(g_tcp[i]); closesocket(g_udp[i]); }
+    CHECK(ProxyBridge_ReplaceApplicationRules(NULL, 0));
+    ProxyBridge_DeleteProxyConfig(cfg);
+    remove_connection(portP, TRUE, FALSE);
+    sockmap_udp_reset();
+    sockmap_udp_set_test_mode(FALSE);
+    g_udp_max_sessions = 512;
+    g_application_mode = FALSE;
+}
+
 int main(void)
 {
     WSADATA wsa; WSAStartup(MAKEWORD(2, 2), &wsa);
@@ -615,5 +762,6 @@ int main(void)
     test_relay_app_mode_isolation();
     test_relay_app_mode_diff_endpoints_v6_and_idle();
     test_relay_app_mode_assoc_fail_and_restart();
+    test_relay_socket_close_port_reuse_before_send();
     return pbtest_done("test_udp");
 }

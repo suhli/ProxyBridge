@@ -284,24 +284,26 @@ int main(void)
         CHECK(match_rule_v6("unmatched.exe", dst6, 443, TRUE, NULL) == RULE_ACTION_DIRECT);
 
         /* Cached UDP DIRECT decisions and tracked UDP flows must be invalidated immediately on rule or proxy change */
-        udp_direct_remember(FALSE, &dst4, 54321, 53);
-        udp_direct_remember(TRUE,  dst6,  54322, 443);
-        CHECK(udp_direct_cached(FALSE, &dst4, 54321, 53));
-        CHECK(udp_direct_cached(TRUE,  dst6,  54322, 443));
-        add_connection(54323, TRUE, htonl(INADDR_LOOPBACK), dst4, 443, socks5_id, 1001, 11);
-        CHECK(udp_flow_validate(54323, FALSE, dst4, NULL, 443));
+        UINT32 lb4 = htonl(INADDR_LOOPBACK);
+        UINT8  lb6[16] = {0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1};
+        udp_direct_remember(FALSE, &lb4, &dst4, 54321, 53);
+        udp_direct_remember(TRUE,  lb6,  dst6,  54322, 443);
+        CHECK(udp_direct_cached(FALSE, &lb4, &dst4, 54321, 53));
+        CHECK(udp_direct_cached(TRUE,  lb6,  dst6,  54322, 443));
+        add_connection(54323, TRUE, lb4, dst4, 443, socks5_id, 1001, 11);
+        CHECK(udp_flow_validate(54323, FALSE, lb4, NULL, dst4, NULL, 443));
 
         CHECK(ProxyBridge_ReplaceApplicationRules(NULL, 0));
-        CHECK(!udp_direct_cached(FALSE, &dst4, 54321, 53));
-        CHECK(!udp_direct_cached(TRUE,  dst6,  54322, 443));
-        CHECK(!udp_flow_validate(54323, FALSE, dst4, NULL, 443));
+        CHECK(!udp_direct_cached(FALSE, &lb4, &dst4, 54321, 53));
+        CHECK(!udp_direct_cached(TRUE,  lb6,  dst6,  54322, 443));
+        CHECK(!udp_flow_validate(54323, FALSE, lb4, NULL, dst4, NULL, 443));
 
         /* Proxy edit also invalidates stale UDP direct & flow caches */
-        udp_direct_remember(FALSE, &dst4, 54321, 53);
-        add_connection(54324, TRUE, htonl(INADDR_LOOPBACK), dst4, 443, socks5_id, 1001, 11);
+        udp_direct_remember(FALSE, &lb4, &dst4, 54321, 53);
+        add_connection(54324, TRUE, lb4, dst4, 443, socks5_id, 1001, 11);
         CHECK(ProxyBridge_EditProxyConfig(socks5_id, PROXY_TYPE_HTTP, "127.0.0.1", 8081, "", "", FALSE));
-        CHECK(!udp_direct_cached(FALSE, &dst4, 54321, 53));
-        CHECK(!udp_flow_validate(54324, FALSE, dst4, NULL, 443));
+        CHECK(!udp_direct_cached(FALSE, &lb4, &dst4, 54321, 53));
+        CHECK(!udp_flow_validate(54324, FALSE, lb4, NULL, dst4, NULL, 443));
 
         CHECK(ProxyBridge_DeleteProxyConfig(chain_id));
         CHECK(ProxyBridge_DeleteProxyConfig(http_id));
@@ -364,6 +366,11 @@ int main(void)
                 CHECK(ProxyBridge_GetApplicationStats(&id41, &st41, 1));
                 CHECK(st41.sent == 0 && st41.received == 0 && st41.established == 0 && st41.failed == 0 && st41.active == 0);
             }
+
+            /* Verify g_tl_rule_gen is captured atomically with matched rule node under g_rules_lock */
+            CHECK(m4("edit_keep.exe", "8.8.8.8", 443) == RULE_ACTION_PROXY && g_tl_rule_id == 40 && g_tl_rule_gen == g40);
+            CHECK(m4("brand_new_41.exe", "8.8.8.8", 443) == RULE_ACTION_PROXY && g_tl_rule_id == 41 && g_tl_rule_gen == g41_new);
+            CHECK(m4("unmatched.exe", "8.8.8.8", 443) == RULE_ACTION_DIRECT && g_tl_rule_id == 0 && g_tl_rule_gen == 0);
 
             /* Close rule 40's sessions + extra spurious closes -> active clamps at 0 (no underflow!) */
             application_closed_gen(40, g40);

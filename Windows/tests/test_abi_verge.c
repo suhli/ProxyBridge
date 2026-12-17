@@ -47,6 +47,7 @@ _Static_assert(sizeof(BOOL) == 4 && PB_APPLICATION_RULE_MAX_ID == 65535u, "BOOL 
 
 typedef BOOL   (*PFN_Start)(void);
 typedef BOOL   (*PFN_Stop)(void);
+typedef int    (*PFN_GetEngineState)(void);
 typedef BOOL   (*PFN_ReplaceApplicationRules)(const PB_APPLICATION_RULE *, UINT32);
 typedef BOOL   (*PFN_GetApplicationStats)(const UINT32 *, PB_APPLICATION_STATS *, UINT32);
 typedef BOOL   (*PFN_MatchesProcess)(const char *, const char *);
@@ -68,6 +69,7 @@ static const char *const kRequiredExports[] = {
     "ProxyBridge_EditRule",
     "ProxyBridge_EnableRule",
     "ProxyBridge_GetApplicationStats",
+    "ProxyBridge_GetEngineState",
     "ProxyBridge_GetFlows",
     "ProxyBridge_GetRulePosition",
     "ProxyBridge_MatchesProcess",
@@ -96,6 +98,7 @@ static void verify_dll_cycle(const wchar_t *dllPath, BOOL startEngine)
 
     PFN_Start                   pStart   = (PFN_Start)(void *)GetProcAddress(mod, "ProxyBridge_Start");
     PFN_Stop                    pStop    = (PFN_Stop)(void *)GetProcAddress(mod, "ProxyBridge_Stop");
+    PFN_GetEngineState          pState   = (PFN_GetEngineState)(void *)GetProcAddress(mod, "ProxyBridge_GetEngineState");
     PFN_ReplaceApplicationRules pReplace = (PFN_ReplaceApplicationRules)(void *)GetProcAddress(mod, "ProxyBridge_ReplaceApplicationRules");
     PFN_GetApplicationStats     pStats   = (PFN_GetApplicationStats)(void *)GetProcAddress(mod, "ProxyBridge_GetApplicationStats");
     PFN_MatchesProcess          pMatch   = (PFN_MatchesProcess)(void *)GetProcAddress(mod, "ProxyBridge_MatchesProcess");
@@ -106,6 +109,7 @@ static void verify_dll_cycle(const wchar_t *dllPath, BOOL startEngine)
     PFN_SetLocalBypassPorts     pBypass  = (PFN_SetLocalBypassPorts)(void *)GetProcAddress(mod, "ProxyBridge_SetLocalBypassPorts");
 
     CHECK(!pRunning());
+    CHECK(pState() == 0);
     CHECK(!pStop());
 
     /* Proxy config lifecycle (plain proxies + chain) */

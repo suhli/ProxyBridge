@@ -115,6 +115,12 @@ DWORD get_process_id_from_connection(UINT32 src_ip, UINT16 src_port)
 // Get process ID for UDP connection
 DWORD get_process_id_from_udp_connection(UINT32 src_ip, UINT16 src_port)
 {
+    UINT8 ip4[16] = {0};
+    memcpy(ip4, &src_ip, 4);
+    DWORD sm_pid = 0;
+    if (sockmap_udp_lookup(src_port, FALSE, ip4, &sm_pid, NULL, NULL) && sm_pid != 0)
+        return sm_pid;
+
     DWORD cached_pid = get_cached_pid(src_ip, src_port, TRUE);
     if (cached_pid != 0)
         return cached_pid;
@@ -187,6 +193,10 @@ DWORD get_process_id_from_connection_v6(const UINT8 src_ip6[16], UINT16 src_port
 
 DWORD get_process_id_from_udp_connection_v6(const UINT8 src_ip6[16], UINT16 src_port)
 {
+    DWORD sm_pid = 0;
+    if (sockmap_udp_lookup(src_port, TRUE, src_ip6, &sm_pid, NULL, NULL) && sm_pid != 0)
+        return sm_pid;
+
     DWORD pid = 0;
 
     MIB_UDP6TABLE_OWNER_PID *udp_table = (MIB_UDP6TABLE_OWNER_PID *)owner_table_fetch(TRUE, AF_INET6);
@@ -281,6 +291,7 @@ DWORD get_cached_pid(UINT32 src_ip, UINT16 src_port, BOOL is_udp)
 {
     UINT32 hash = pid_cache_hash(src_ip, src_port, is_udp);
     ULONGLONG current_time = GetTickCount64();
+    LONG cur_sgen = is_udp ? sockmap_udp_port_gen(src_port, FALSE) : 0;
     DWORD pid = 0;
 
     AcquireSRWLockShared(&lock);
@@ -292,7 +303,9 @@ DWORD get_cached_pid(UINT32 src_ip, UINT16 src_port, BOOL is_udp)
             entry->src_port == src_port &&
             entry->is_udp == is_udp)
         {
-            pid = (current_time - entry->timestamp < PID_CACHE_TTL_MS) ? entry->pid : 0;
+            if (current_time - entry->timestamp < PID_CACHE_TTL_MS &&
+                (!is_udp || entry->sock_gen == cur_sgen))
+                pid = entry->pid;
             break;
         }
         entry = entry->next;
@@ -306,6 +319,7 @@ void cache_pid(UINT32 src_ip, UINT16 src_port, DWORD pid, BOOL is_udp)
 {
     UINT32 hash = pid_cache_hash(src_ip, src_port, is_udp);
     ULONGLONG current_time = GetTickCount64();
+    LONG cur_sgen = is_udp ? sockmap_udp_port_gen(src_port, FALSE) : 0;
 
     AcquireSRWLockExclusive(&lock);
 
@@ -318,6 +332,7 @@ void cache_pid(UINT32 src_ip, UINT16 src_port, DWORD pid, BOOL is_udp)
         {
             entry->pid = pid;
             entry->timestamp = current_time;
+            entry->sock_gen = cur_sgen;
             ReleaseSRWLockExclusive(&lock);
             return;
         }
@@ -332,6 +347,7 @@ void cache_pid(UINT32 src_ip, UINT16 src_port, DWORD pid, BOOL is_udp)
         new_entry->pid = pid;
         new_entry->timestamp = current_time;
         new_entry->is_udp = is_udp;
+        new_entry->sock_gen = cur_sgen;
         new_entry->next = pid_cache[hash];
         pid_cache[hash] = new_entry;
     }
@@ -377,6 +393,29 @@ void remove_cached_pid(UINT32 src_ip, UINT16 src_port, BOOL is_udp)
             break;
         }
         pp = &(*pp)->next;
+    }
+    ReleaseSRWLockExclusive(&lock);
+}
+
+void remove_cached_pid_port(UINT16 src_port, BOOL is_udp)
+{
+    AcquireSRWLockExclusive(&lock);
+    for (int i = 0; i < PID_CACHE_SIZE; i++)
+    {
+        PID_CACHE_ENTRY **pp = &pid_cache[i];
+        while (*pp != NULL)
+        {
+            if ((*pp)->src_port == src_port && (*pp)->is_udp == is_udp)
+            {
+                PID_CACHE_ENTRY *to_free = *pp;
+                *pp = (*pp)->next;
+                free(to_free);
+            }
+            else
+            {
+                pp = &(*pp)->next;
+            }
+        }
     }
     ReleaseSRWLockExclusive(&lock);
 }

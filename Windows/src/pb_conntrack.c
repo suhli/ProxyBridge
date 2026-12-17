@@ -12,7 +12,16 @@ static UINT64 next_flow_id(void)
 
 void add_connection(UINT16 src_port, BOOL is_udp, UINT32 src_ip, UINT32 dest_ip, UINT16 dest_port, UINT32 proxy_config_id, DWORD pid, UINT32 rule_id)
 {
-    LONG rgen = application_rule_gen(rule_id);
+    LONG rgen = (rule_id != 0 && rule_id == g_tl_rule_id && g_tl_rule_gen != 0) ? g_tl_rule_gen : application_rule_gen(rule_id);
+    UINT64 ep_id = 0;
+    LONG sgen = 0;
+    if (is_udp)
+    {
+        UINT8 ip4[16] = {0};
+        memcpy(ip4, &src_ip, 4);
+        if (!sockmap_udp_lookup(src_port, FALSE, ip4, NULL, &ep_id, &sgen))
+            sgen = sockmap_udp_port_gen(src_port, FALSE);
+    }
     AcquireSRWLockExclusive(&lock);
 
     int hash = src_port % CONNECTION_HASH_SIZE;
@@ -22,6 +31,11 @@ void add_connection(UINT16 src_port, BOOL is_udp, UINT32 src_ip, UINT32 dest_ip,
     // IPv6 flow - may legitimately share a numeric local port at the same time.
     while (existing != NULL) {
         if (existing->src_port == src_port && existing->is_udp == is_udp && !existing->is_ipv6) {
+            BOOL same_udp_socket_retarget = is_udp && ep_id != 0 &&
+                existing->endpoint_id == ep_id && existing->sock_gen == sgen &&
+                existing->src_ip == src_ip && existing->pid == pid &&
+                existing->rule_id == rule_id && existing->rule_gen == rgen &&
+                existing->proxy_config_id == proxy_config_id;
             existing->is_ipv6 = FALSE;
             existing->pid = pid;
             existing->rule_id = rule_id;
@@ -33,9 +47,14 @@ void add_connection(UINT16 src_port, BOOL is_udp, UINT32 src_ip, UINT32 dest_ip,
             existing->is_tracked = TRUE;
             existing->fin_flags = 0;
             existing->policy_gen = InterlockedCompareExchange(&g_policy_gen, 0, 0);
-            existing->flow_id = next_flow_id();
-            InterlockedExchange64(&existing->up_bytes, 0);
-            InterlockedExchange64(&existing->down_bytes, 0);
+            existing->endpoint_id = ep_id;
+            existing->sock_gen = sgen;
+            if (!same_udp_socket_retarget)
+            {
+                existing->flow_id = next_flow_id();
+                InterlockedExchange64(&existing->up_bytes, 0);
+                InterlockedExchange64(&existing->down_bytes, 0);
+            }
             existing->last_activity = GetTickCount64();
             ReleaseSRWLockExclusive(&lock);
             return;
@@ -61,6 +80,8 @@ void add_connection(UINT16 src_port, BOOL is_udp, UINT32 src_ip, UINT32 dest_ip,
     conn->is_tracked = TRUE;
     conn->is_ipv6 = FALSE;
     conn->policy_gen = InterlockedCompareExchange(&g_policy_gen, 0, 0);
+    conn->endpoint_id = ep_id;
+    conn->sock_gen = sgen;
     conn->flow_id = next_flow_id();
     conn->last_activity = GetTickCount64();
 
@@ -71,7 +92,14 @@ void add_connection(UINT16 src_port, BOOL is_udp, UINT32 src_ip, UINT32 dest_ip,
 
 void add_connection_v6(UINT16 src_port, BOOL is_udp, const UINT8 src_ip6[16], const UINT8 dest_ip6[16], UINT16 dest_port, UINT32 proxy_config_id, DWORD pid, UINT32 rule_id)
 {
-    LONG rgen = application_rule_gen(rule_id);
+    LONG rgen = (rule_id != 0 && rule_id == g_tl_rule_id && g_tl_rule_gen != 0) ? g_tl_rule_gen : application_rule_gen(rule_id);
+    UINT64 ep_id = 0;
+    LONG sgen = 0;
+    if (is_udp)
+    {
+        if (!sockmap_udp_lookup(src_port, TRUE, src_ip6, NULL, &ep_id, &sgen))
+            sgen = sockmap_udp_port_gen(src_port, TRUE);
+    }
     AcquireSRWLockExclusive(&lock);
 
     int hash = src_port % CONNECTION_HASH_SIZE;
@@ -79,6 +107,11 @@ void add_connection_v6(UINT16 src_port, BOOL is_udp, const UINT8 src_ip6[16], co
 
     while (existing != NULL) {
         if (existing->src_port == src_port && existing->is_udp == is_udp && existing->is_ipv6) {
+            BOOL same_udp_socket_retarget = is_udp && ep_id != 0 &&
+                existing->endpoint_id == ep_id && existing->sock_gen == sgen &&
+                memcmp(existing->src_ip6, src_ip6, 16) == 0 && existing->pid == pid &&
+                existing->rule_id == rule_id && existing->rule_gen == rgen &&
+                existing->proxy_config_id == proxy_config_id;
             existing->is_ipv6 = TRUE;
             existing->pid = pid;
             existing->rule_id = rule_id;
@@ -90,9 +123,14 @@ void add_connection_v6(UINT16 src_port, BOOL is_udp, const UINT8 src_ip6[16], co
             existing->is_tracked = TRUE;
             existing->fin_flags = 0;
             existing->policy_gen = InterlockedCompareExchange(&g_policy_gen, 0, 0);
-            existing->flow_id = next_flow_id();
-            InterlockedExchange64(&existing->up_bytes, 0);
-            InterlockedExchange64(&existing->down_bytes, 0);
+            existing->endpoint_id = ep_id;
+            existing->sock_gen = sgen;
+            if (!same_udp_socket_retarget)
+            {
+                existing->flow_id = next_flow_id();
+                InterlockedExchange64(&existing->up_bytes, 0);
+                InterlockedExchange64(&existing->down_bytes, 0);
+            }
             existing->last_activity = GetTickCount64();
             ReleaseSRWLockExclusive(&lock);
             return;
@@ -120,6 +158,8 @@ void add_connection_v6(UINT16 src_port, BOOL is_udp, const UINT8 src_ip6[16], co
     conn->proxy_config_id = proxy_config_id;
     conn->is_tracked = TRUE;
     conn->policy_gen = InterlockedCompareExchange(&g_policy_gen, 0, 0);
+    conn->endpoint_id = ep_id;
+    conn->sock_gen = sgen;
     conn->flow_id = next_flow_id();
     conn->last_activity = GetTickCount64();
     conn->next = connection_hash_table[hash];
@@ -156,7 +196,7 @@ BOOL get_connection_full_v6_x(UINT16 src_port, BOOL is_udp, UINT8 dest_ip6[16], 
     return found;
 }
 
-BOOL udp_flow_get(UINT16 port, BOOL is_ipv6, UINT32 up, UINT32 down, UINT32 *proxy_config_id, DWORD *pid, UINT32 *rule_id, LONG *rule_gen, UINT64 *flow_id, UINT8 app_ip[16])
+BOOL udp_flow_get(UINT16 port, BOOL is_ipv6, UINT32 up, UINT32 down, UINT32 *proxy_config_id, DWORD *pid, UINT32 *rule_id, LONG *rule_gen, UINT64 *flow_id, UINT64 *endpoint_id, LONG *sock_gen, UINT8 app_ip[16])
 {
     BOOL found = FALSE;
     AcquireSRWLockShared(&lock);
@@ -168,6 +208,8 @@ BOOL udp_flow_get(UINT16 port, BOOL is_ipv6, UINT32 up, UINT32 down, UINT32 *pro
         if (rule_id != NULL) *rule_id = c->rule_id;
         if (rule_gen != NULL) *rule_gen = c->rule_gen;
         if (flow_id != NULL) *flow_id = c->flow_id;
+        if (endpoint_id != NULL) *endpoint_id = c->endpoint_id;
+        if (sock_gen != NULL) *sock_gen = c->sock_gen;
         if (app_ip != NULL) { if (is_ipv6) memcpy(app_ip, c->src_ip6, 16); else memcpy(app_ip, &c->src_ip, 4); }
         if (up) InterlockedExchangeAdd64(&c->up_bytes, (LONG64)up);
         if (down) InterlockedExchangeAdd64(&c->down_bytes, (LONG64)down);
@@ -177,6 +219,64 @@ BOOL udp_flow_get(UINT16 port, BOOL is_ipv6, UINT32 up, UINT32 down, UINT32 *pro
     }
     ReleaseSRWLockShared(&lock);
     return found;
+}
+
+BOOL udp_flow_is_alive(UINT16 port, BOOL is_ipv6, UINT64 flow_id, DWORD pid, UINT64 endpoint_id, const UINT8 app_ip[16])
+{
+    BOOL alive = FALSE;
+    int ip_len = is_ipv6 ? 16 : 4;
+    AcquireSRWLockShared(&lock);
+    for (CONNECTION_INFO *c = connection_hash_table[port % CONNECTION_HASH_SIZE]; c != NULL; c = c->next)
+    {
+        if (c->src_port != port || !c->is_udp || !c->is_ipv6 != !is_ipv6) continue;
+        BOOL ip_ok = (app_ip == NULL) ||
+                     (is_ipv6 ? memcmp(c->src_ip6, app_ip, 16) == 0 : memcmp(&c->src_ip, app_ip, (size_t)ip_len) == 0);
+        if (c->flow_id == flow_id && c->pid == pid && c->endpoint_id == endpoint_id && ip_ok)
+            alive = TRUE;
+        break;
+    }
+    ReleaseSRWLockShared(&lock);
+    return alive;
+}
+
+void udp_conntrack_invalidate_socket(UINT16 port, BOOL is_ipv6, const UINT8 local_ip[16], BOOL is_wildcard, UINT64 endpoint_id, BOOL is_close)
+{
+    int hash = port % CONNECTION_HASH_SIZE;
+    AcquireSRWLockExclusive(&lock);
+    CONNECTION_INFO **pp = &connection_hash_table[hash];
+    while (*pp != NULL)
+    {
+        CONNECTION_INFO *c = *pp;
+        if (c->src_port == port && c->is_udp && !c->is_ipv6 == !is_ipv6)
+        {
+            BOOL ip_overlap = is_wildcard || local_ip == NULL ||
+                (is_ipv6 ? memcmp(c->src_ip6, local_ip, 16) == 0 : memcmp(&c->src_ip, local_ip, 4) == 0);
+            BOOL evict = FALSE;
+            if (is_close)
+            {
+                if (endpoint_id != 0 && c->endpoint_id != 0)
+                    evict = (c->endpoint_id == endpoint_id);
+                else
+                    evict = ip_overlap;
+            }
+            else
+            {
+                // New BIND/CONNECT on this port: evict any prior socket's conntrack entry.
+                if (endpoint_id != 0 && c->endpoint_id != 0)
+                    evict = (c->endpoint_id != endpoint_id) && ip_overlap;
+                else
+                    evict = ip_overlap;
+            }
+            if (evict)
+            {
+                *pp = c->next;
+                free(c);
+                continue;
+            }
+        }
+        pp = &(*pp)->next;
+    }
+    ReleaseSRWLockExclusive(&lock);
 }
 
 BOOL udp_flow_acct(UINT16 port, BOOL is_ipv6, UINT64 flow_id, UINT32 up, UINT32 down)
@@ -214,75 +314,120 @@ LONG conntrack_get_rule_gen(UINT16 src_port, BOOL is_udp, BOOL is_ipv6)
 }
 
 // ---- UDP flow validation + direct-decision cache (see pb_internal.h) ----
-BOOL udp_flow_validate(UINT16 src_port, BOOL is_ipv6, UINT32 dest_ip, const UINT8 dest_ip6[16], UINT16 dest_port)
+BOOL udp_flow_validate(UINT16 src_port, BOOL is_ipv6, UINT32 src_ip, const UINT8 src_ip6[16], UINT32 dest_ip, const UINT8 dest_ip6[16], UINT16 dest_port)
 {
     ULONGLONG now = GetTickCount64();
     LONG cur_gen = InterlockedCompareExchange(&g_policy_gen, 0, 0);
     int hash = src_port % CONNECTION_HASH_SIZE;
-    BOOL need_write = FALSE, valid = FALSE;
+    BOOL found = FALSE, same_src = FALSE, same_dest = FALSE, stale_policy_or_idle = FALSE;
+    DWORD pid = 0; UINT64 ep_id = 0; LONG sgen = 0;
+    UINT8 src_bytes[16] = {0};
+    if (is_ipv6) { if (src_ip6) memcpy(src_bytes, src_ip6, 16); }
+    else         { memcpy(src_bytes, &src_ip, 4); }
 
     AcquireSRWLockShared(&lock);
     CONNECTION_INFO *c = connection_hash_table[hash];
     while (c != NULL && !(c->src_port == src_port && c->is_udp && c->is_ipv6 == is_ipv6)) c = c->next;
-    if (c == NULL) { ReleaseSRWLockShared(&lock); return FALSE; }
-    BOOL same = (c->orig_dest_port == dest_port) &&
-                (is_ipv6 ? memcmp(c->orig_dest_ip6, dest_ip6, 16) == 0 : c->orig_dest_ip == dest_ip);
-    if (c->policy_gen != cur_gen || (c->last_activity < now && now - c->last_activity > UDP_REEVAL_IDLE_MS)) need_write = TRUE;   // evict on policy change or idle
-    else if (same) { InterlockedExchange64((LONGLONG volatile*)&c->last_activity, (LONGLONG)now); valid = TRUE; }
-    else need_write = TRUE;                                                   // retarget
+    if (c != NULL)
+    {
+        found = TRUE;
+        pid = c->pid;
+        ep_id = c->endpoint_id;
+        sgen = c->sock_gen;
+        same_src = is_ipv6 ? (src_ip6 != NULL && memcmp(c->src_ip6, src_ip6, 16) == 0) : (c->src_ip == src_ip);
+        same_dest = (c->orig_dest_port == dest_port) &&
+                    (is_ipv6 ? (dest_ip6 != NULL && memcmp(c->orig_dest_ip6, dest_ip6, 16) == 0) : c->orig_dest_ip == dest_ip);
+        stale_policy_or_idle = (c->policy_gen != cur_gen) ||
+                               (c->last_activity < now && now - c->last_activity > UDP_REEVAL_IDLE_MS);
+        if (same_src && same_dest && !stale_policy_or_idle)
+            InterlockedExchange64((LONGLONG volatile*)&c->last_activity, (LONGLONG)now);
+    }
     ReleaseSRWLockShared(&lock);
-    if (!need_write) return valid;
+    if (!found) return FALSE;
 
+    BOOL sock_ok = sockmap_udp_is_valid(src_port, is_ipv6, src_bytes, pid, ep_id, sgen);
+    if (same_src && same_dest && !stale_policy_or_idle && sock_ok)
+        return TRUE;
+
+    // On destination retarget for the SAME live socket (same_src && sock_ok && !stale_policy_or_idle),
+    // return FALSE WITHOUT evicting so ProxyBridge.c re-evaluates rules/overrides for the new target.
+    if (same_src && !same_dest && !stale_policy_or_idle && sock_ok)
+        return FALSE;
+
+    // Policy changed, idle expired, local IP changed, or socket closed/reused: evict the stale entry.
     AcquireSRWLockExclusive(&lock);
     CONNECTION_INFO **pp = &connection_hash_table[hash];
     while (*pp != NULL && !((*pp)->src_port == src_port && (*pp)->is_udp && (*pp)->is_ipv6 == is_ipv6)) pp = &(*pp)->next;
     c = *pp;
-    if (c == NULL) { ReleaseSRWLockExclusive(&lock); return FALSE; }
-    if (c->policy_gen != cur_gen || (c->last_activity < now && now - c->last_activity > UDP_REEVAL_IDLE_MS))
+    if (c != NULL)
     {
-        *pp = c->next;
-        free(c);
-        valid = FALSE;
-    }
-    else
-    {
-        c->orig_dest_port = dest_port;
-        if (is_ipv6) memcpy(c->orig_dest_ip6, dest_ip6, 16); else c->orig_dest_ip = dest_ip;
-        c->last_activity = now;
-        valid = TRUE;
+        BOOL cur_same_src = is_ipv6 ? (src_ip6 != NULL && memcmp(c->src_ip6, src_ip6, 16) == 0) : (c->src_ip == src_ip);
+        BOOL cur_stale = (c->policy_gen != cur_gen) ||
+                         (c->last_activity < now && now - c->last_activity > UDP_REEVAL_IDLE_MS) ||
+                         !cur_same_src || !sock_ok;
+        if (cur_stale)
+        {
+            *pp = c->next;
+            free(c);
+        }
     }
     ReleaseSRWLockExclusive(&lock);
-    return valid;
+    return FALSE;
 }
 
 #define UDP_DIRECT_SLOTS 4096
-typedef struct { UINT8 dst[16]; UINT16 sp, dp; BOOL v6; DWORD until; LONG gen; } UDP_DIRECT_ENTRY;
+typedef struct {
+    UINT8  src[16];
+    UINT8  dst[16];
+    UINT16 sp, dp;
+    BOOL   v6;
+    DWORD  until;
+    LONG   gen;
+    LONG   sock_gen;
+    UINT64 endpoint_id;
+} UDP_DIRECT_ENTRY;
 static UDP_DIRECT_ENTRY g_udp_direct[UDP_DIRECT_SLOTS];
 
-static UDP_DIRECT_ENTRY *udp_direct_slot(BOOL v6, const void *dst, UINT16 sp, UINT16 dp, UINT8 key[16])
+static UDP_DIRECT_ENTRY *udp_direct_slot(BOOL v6, const void *src, const void *dst, UINT16 sp, UINT16 dp, UINT8 skey[16], UINT8 dkey[16])
 {
-    memset(key, 0, 16);
-    memcpy(key, dst, v6 ? 16 : 4);
+    memset(skey, 0, 16);
+    memset(dkey, 0, 16);
+    int len = v6 ? 16 : 4;
+    if (src) memcpy(skey, src, (size_t)len);
+    if (dst) memcpy(dkey, dst, (size_t)len);
     UINT32 h = ((UINT32)sp << 16) ^ dp ^ (v6 ? 0x9E3779B9u : 0);
-    for (int i = 0; i < 16; i++) h = h * 31u + key[i];
+    for (int i = 0; i < 16; i++) h = h * 31u + skey[i];
+    for (int i = 0; i < 16; i++) h = h * 31u + dkey[i];
     return &g_udp_direct[h % UDP_DIRECT_SLOTS];
 }
 
-BOOL udp_direct_cached(BOOL is_ipv6, const void *dst, UINT16 src_port, UINT16 dst_port)
+BOOL udp_direct_cached(BOOL is_ipv6, const void *src, const void *dst, UINT16 src_port, UINT16 dst_port)
 {
-    UINT8 key[16];
+    UINT8 skey[16], dkey[16];
     LONG cur_gen = InterlockedCompareExchange(&g_policy_gen, 0, 0);
-    UDP_DIRECT_ENTRY *e = udp_direct_slot(is_ipv6, dst, src_port, dst_port, key);
-    return e->until != 0 && e->gen == cur_gen && e->sp == src_port && e->dp == dst_port && e->v6 == is_ipv6 &&
-           memcmp(e->dst, key, 16) == 0 && (int)(e->until - GetTickCount()) > 0;
+    LONG cur_sgen = sockmap_udp_port_gen(src_port, is_ipv6);
+    UDP_DIRECT_ENTRY *e = udp_direct_slot(is_ipv6, src, dst, src_port, dst_port, skey, dkey);
+    if (e->until == 0 || e->gen != cur_gen || e->sock_gen != cur_sgen ||
+        e->sp != src_port || e->dp != dst_port || e->v6 != is_ipv6 ||
+        memcmp(e->src, skey, 16) != 0 || memcmp(e->dst, dkey, 16) != 0 ||
+        (int)(e->until - GetTickCount()) <= 0)
+        return FALSE;
+    return sockmap_udp_is_valid(src_port, is_ipv6, skey, 0, e->endpoint_id, e->sock_gen);
 }
 
-void udp_direct_remember(BOOL is_ipv6, const void *dst, UINT16 src_port, UINT16 dst_port)
+void udp_direct_remember(BOOL is_ipv6, const void *src, const void *dst, UINT16 src_port, UINT16 dst_port)
 {
-    UINT8 key[16];
+    UINT8 skey[16], dkey[16];
     LONG cur_gen = InterlockedCompareExchange(&g_policy_gen, 0, 0);
-    UDP_DIRECT_ENTRY *e = udp_direct_slot(is_ipv6, dst, src_port, dst_port, key);
-    memcpy(e->dst, key, 16); e->sp = src_port; e->dp = dst_port; e->v6 = is_ipv6; e->gen = cur_gen;
+    UINT64 ep_id = 0;
+    LONG cur_sgen = 0;
+    UDP_DIRECT_ENTRY *e = udp_direct_slot(is_ipv6, src, dst, src_port, dst_port, skey, dkey);
+    if (!sockmap_udp_lookup(src_port, is_ipv6, skey, NULL, &ep_id, &cur_sgen))
+        cur_sgen = sockmap_udp_port_gen(src_port, is_ipv6);
+    memcpy(e->src, skey, 16);
+    memcpy(e->dst, dkey, 16);
+    e->sp = src_port; e->dp = dst_port; e->v6 = is_ipv6;
+    e->gen = cur_gen; e->sock_gen = cur_sgen; e->endpoint_id = ep_id;
     DWORD u = GetTickCount() + UDP_DIRECT_TTL_MS;
     e->until = u ? u : 1;
 }

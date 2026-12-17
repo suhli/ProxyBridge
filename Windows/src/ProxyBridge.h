@@ -123,6 +123,8 @@ PROXYBRIDGE_API void ProxyBridge_SetTrafficLoggingEnabled(BOOL enable);
 PROXYBRIDGE_API void ProxyBridge_ClearConnectionLogs(void);  // Clear connection history from memory
 PROXYBRIDGE_API BOOL ProxyBridge_Start(void);
 PROXYBRIDGE_API BOOL ProxyBridge_Stop(void);
+// Engine lifecycle state: 0=STOPPED, 1=STARTING, 2=RUNNING, 3=STOPPING, 4=STOP_FAILED.
+PROXYBRIDGE_API int  ProxyBridge_GetEngineState(void);
 #ifdef __cplusplus
 }
 #endif

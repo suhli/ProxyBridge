@@ -34,6 +34,8 @@ typedef struct UDP_SESSION {
     UINT16 port; BOOL v6;            // the app socket
     UINT8 app_ip[16];
     UINT64 flow_id;                  // conntrack flow generation (rotates on port reuse / socket reopen)
+    UINT64 endpoint_id;              // WinDivert SOCKET EndpointId (0 if pre-existing or sockmap inactive)
+    LONG sock_gen;                   // per-(port,family) socket generation at session creation
     UINT32 cfg, gen, rule_id; DWORD pid;
     LONG rule_gen;                   // application rule generation (prevents retired-rule stats crosstalk)
     BOOL stats_opened;               // TRUE once application_udp_session_open() has been called for this session
@@ -341,7 +343,7 @@ static BOOL pop_live_spare(UINT32 cfg, UINT32 gen, UDP_ASSOC *out, BOOL *proxy_f
     }
 }
 
-static UDP_SESSION *sess_new(UINT16 port, BOOL v6, const PROXY_CONFIG *c, DWORD pid, UINT32 rule_id, LONG rule_gen, UINT64 flow_id, const UINT8 app_ip[16])
+static UDP_SESSION *sess_new(UINT16 port, BOOL v6, const PROXY_CONFIG *c, DWORD pid, UINT32 rule_id, LONG rule_gen, UINT64 flow_id, UINT64 endpoint_id, LONG sock_gen, const UINT8 app_ip[16])
 {
     BOOL app_mode = g_application_mode;
     int cap = g_udp_max_sessions;
@@ -385,7 +387,7 @@ static UDP_SESSION *sess_new(UINT16 port, BOOL v6, const PROXY_CONFIG *c, DWORD 
     UDP_SESSION *s = (UDP_SESSION *)calloc(1, sizeof(*s));
     if (s == NULL) { assoc_close(&own); return NULL; }
     s->port = port; s->v6 = v6; s->cfg = c->config_id; s->gen = c->gen;
-    s->rule_id = rule_id; s->rule_gen = rule_gen; s->flow_id = flow_id; s->pid = pid;
+    s->rule_id = rule_id; s->rule_gen = rule_gen; s->flow_id = flow_id; s->endpoint_id = endpoint_id; s->sock_gen = sock_gen; s->pid = pid;
     memcpy(s->app_ip, app_ip, 16);
     s->a = own;
     if (s->a.udp != INVALID_SOCKET) g_own_n++;
@@ -418,33 +420,36 @@ static void from_app(BOOL v6, UINT16 port, UINT8 *buf, int n)
 {
     int h = hdr_len(v6);
     if (n < h || buf[3] != (v6 ? SOCKS5_ATYP_IPV6 : SOCKS5_ATYP_IPV4)) return;
-    UINT32 cfg_id = 0, rule_id = 0; DWORD pid = 0; LONG rule_gen = 0; UINT64 flow_id = 0; UINT8 app[16] = {0};
-    BOOL known = udp_flow_get(port, v6, 0, 0, &cfg_id, &pid, &rule_id, &rule_gen, &flow_id, app);
+    UINT32 cfg_id = 0, rule_id = 0; DWORD pid = 0; LONG rule_gen = 0, sock_gen = 0; UINT64 flow_id = 0, endpoint_id = 0; UINT8 app[16] = {0};
+    BOOL known = udp_flow_get(port, v6, 0, 0, &cfg_id, &pid, &rule_id, &rule_gen, &flow_id, &endpoint_id, &sock_gen, app);
     PROXY_CONFIG *c = known ? find_proxy_config(cfg_id) : NULL;
     UDP_SESSION *s = sess_find(port, v6);
 
-    if (!known)
+    if (!known || !sockmap_udp_is_valid(port, v6, app, pid, endpoint_id, sock_gen))
     {
-        // Conntrack entry expired or was invalidated by a policy change: tear down any stale session.
+        // Conntrack entry expired, invalidated by policy change, or underlying UDP socket closed/reused:
+        // tear down any stale session and refuse unsafe forwarding.
         if (s != NULL) sess_close(s);
         return;
     }
 
-    // Rotate session whenever proxy, generation, PID, rule, rule generation, flow identity, or local IP changed.
+    // Rotate session whenever proxy, generation, PID, rule, rule generation, flow/socket identity, or local IP changed.
     if (s && (c == NULL || c->type != PROXY_TYPE_SOCKS5 || c->config_id != s->cfg || c->gen != s->gen ||
-              pid != s->pid || rule_id != s->rule_id || rule_gen != s->rule_gen || flow_id != s->flow_id ||
+              pid != s->pid || rule_id != s->rule_id || rule_gen != s->rule_gen ||
+              flow_id != s->flow_id || endpoint_id != s->endpoint_id || sock_gen != s->sock_gen ||
               memcmp(app, s->app_ip, v6 ? 16 : 4) != 0))
     {
-        log_message("[UDP] Session identity changed on port %u (pid %lu->%lu, rule %u/%ld->%u/%ld, flow %llu->%llu); closing old association",
+        log_message("[UDP] Session identity changed on port %u (pid %lu->%lu, rule %u/%ld->%u/%ld, flow %llu->%llu, ep %llu->%llu); closing old association",
                     (unsigned)port, (unsigned long)s->pid, (unsigned long)pid,
                     (unsigned)s->rule_id, (long)s->rule_gen, (unsigned)rule_id, (long)rule_gen,
-                    (unsigned long long)s->flow_id, (unsigned long long)flow_id);
+                    (unsigned long long)s->flow_id, (unsigned long long)flow_id,
+                    (unsigned long long)s->endpoint_id, (unsigned long long)endpoint_id);
         sess_close(s);
         s = NULL;
     }
     if (s == NULL && c && c->type == PROXY_TYPE_SOCKS5)
     {
-        s = sess_new(port, v6, c, pid, rule_id, rule_gen, flow_id, app);
+        s = sess_new(port, v6, c, pid, rule_id, rule_gen, flow_id, endpoint_id, sock_gen, app);
         if (s == NULL) application_failed_gen(rule_id, rule_gen);
     }
     if (s == NULL) return;
@@ -468,11 +473,20 @@ static void from_app(BOOL v6, UINT16 port, UINT8 *buf, int n)
     }
 }
 
-// A datagram from the proxy for this app socket: passed on with its header, which names the real sender.
+// A datagram from the proxy for this app socket: re-validate socket identity before delivering,
+// so a late reply from a closed/reused socket NEVER reaches a new socket on the same local port.
 static void to_app(UDP_SESSION *s, UINT8 *buf, int n)
 {
     int h = hdr_len(s->v6);
     if (n < h || buf[2] != 0 || buf[3] != (s->v6 ? SOCKS5_ATYP_IPV6 : SOCKS5_ATYP_IPV4)) return;   // fragment, name, other family
+    if (!udp_flow_is_alive(s->port, s->v6, s->flow_id, s->pid, s->endpoint_id, s->app_ip) ||
+        !sockmap_udp_is_valid(s->port, s->v6, s->app_ip, s->pid, s->endpoint_id, s->sock_gen))
+    {
+        udp_log_ratelimited("[UDP] Dropping late reply for closed/reused socket on port %u (pid=%u)",
+                            (UINT32)s->port, (UINT32)s->pid);
+        sess_close(s);
+        return;
+    }
     s->seen = GetTickCount64();
     int sent;
     if (s->v6)
@@ -548,7 +562,19 @@ static int poll_build(void)
     return n;
 }
 
-// Once a second: drop the associations of proxies that were deleted, edited or are no longer used for UDP, and idle sessions.
+static void sweep_invalidated_sessions(void)
+{
+    for (int b = 0; b < UDP_SESS_BUCKETS; b++)
+        for (UDP_SESSION *s = g_sess[b], *nx; s; s = nx)
+        {
+            nx = s->next;
+            if (!udp_flow_is_alive(s->port, s->v6, s->flow_id, s->pid, s->endpoint_id, s->app_ip) ||
+                !sockmap_udp_is_valid(s->port, s->v6, s->app_ip, s->pid, s->endpoint_id, s->sock_gen))
+                sess_close(s);
+        }
+}
+
+// Once a second: drop the associations of proxies that were deleted, edited or are no longer used for UDP, and idle/closed sessions.
 static void housekeep(void)
 {
     ULONGLONG now = GetTickCount64();
@@ -569,7 +595,10 @@ static void housekeep(void)
         {
             nx = s->next;
             PROXY_CONFIG *c = find_proxy_config(s->cfg);
-            if (!c || c->gen != s->gen || (now > s->seen && now - s->seen > g_udp_session_idle_ms)) sess_close(s);
+            if (!c || c->gen != s->gen || (now > s->seen && now - s->seen > g_udp_session_idle_ms) ||
+                !udp_flow_is_alive(s->port, s->v6, s->flow_id, s->pid, s->endpoint_id, s->app_ip) ||
+                !sockmap_udp_is_valid(s->port, s->v6, s->app_ip, s->pid, s->endpoint_id, s->sock_gen))
+                sess_close(s);
         }
 }
 
@@ -639,11 +668,18 @@ DWORD WINAPI udp_relay_server(LPVOID arg)
 
     int n = 0;
     ULONGLONG next_hk = 0;
+    LONG last_inval = InterlockedCompareExchange(&g_udp_inval_seq, 0, 0);
     g_dirty = TRUE;
     while (running)
     {
+        LONG cur_inval = InterlockedCompareExchange(&g_udp_inval_seq, 0, 0);
+        if (cur_inval != last_inval)
+        {
+            last_inval = cur_inval;
+            sweep_invalidated_sessions();
+        }
         if (g_dirty) n = poll_build();
-        int r = WSAPoll(g_pfd, (ULONG)n, 1000);
+        int r = WSAPoll(g_pfd, (ULONG)n, 250);
         if (GetTickCount64() >= next_hk) { housekeep(); next_hk = GetTickCount64() + 1000; }
         for (int i = 0; r > 0 && i < n; i++)
         {
