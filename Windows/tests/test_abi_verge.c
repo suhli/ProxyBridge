@@ -85,7 +85,7 @@ static const char *const kRequiredExports[] = {
     "ProxyBridge_TestProxyConfigEx",
 };
 
-static void verify_dll_cycle(const wchar_t *dllPath)
+static void verify_dll_cycle(const wchar_t *dllPath, BOOL startEngine)
 {
     HMODULE mod = LoadLibraryExW(dllPath, NULL, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
     CHECK(mod != NULL);
@@ -94,6 +94,7 @@ static void verify_dll_cycle(const wchar_t *dllPath)
     for (size_t i = 0; i < ARRAYSIZE(kRequiredExports); i++)
         CHECK(GetProcAddress(mod, kRequiredExports[i]) != NULL);
 
+    PFN_Start                   pStart   = (PFN_Start)(void *)GetProcAddress(mod, "ProxyBridge_Start");
     PFN_Stop                    pStop    = (PFN_Stop)(void *)GetProcAddress(mod, "ProxyBridge_Stop");
     PFN_ReplaceApplicationRules pReplace = (PFN_ReplaceApplicationRules)(void *)GetProcAddress(mod, "ProxyBridge_ReplaceApplicationRules");
     PFN_GetApplicationStats     pStats   = (PFN_GetApplicationStats)(void *)GetProcAddress(mod, "ProxyBridge_GetApplicationStats");
@@ -155,6 +156,17 @@ static void verify_dll_cycle(const wchar_t *dllPath)
     CHECK(!pStats(&badId, st, 1));
 
     CHECK(pReplace(NULL, 0));
+    if (startEngine)
+    {
+        /* Explicit opt-in real engine lifecycle check (requires Administrator + WinDivert in isolated environment) */
+        CHECK(pStart());
+        CHECK(pRunning());
+        CHECK(!pStart());   /* duplicate Start while running must be rejected */
+        Sleep(250);
+        CHECK(pStop());
+        CHECK(!pRunning());
+        CHECK(!pStop());    /* second Stop while already stopped returns FALSE */
+    }
     CHECK(pDelCfg(id2) && pDelCfg(id1));
     CHECK(FreeLibrary(mod));
 }
@@ -163,11 +175,15 @@ int wmain(int argc, wchar_t **argv)
 {
     wchar_t pathBuf[MAX_PATH] = {0};
     const wchar_t *dllPath = NULL;
-    if (argc > 1 && argv[1][0])
+    BOOL startEngine = FALSE;
+    for (int i = 1; i < argc; i++)
     {
-        dllPath = argv[1];
+        if (wcscmp(argv[i], L"--start-engine") == 0)
+            startEngine = TRUE;
+        else if (argv[i][0] && dllPath == NULL)
+            dllPath = argv[i];
     }
-    else
+    if (dllPath == NULL)
     {
         DWORD n = GetModuleFileNameW(NULL, pathBuf, MAX_PATH);
         if (n > 0 && n < MAX_PATH)
@@ -183,6 +199,6 @@ int wmain(int argc, wchar_t **argv)
         }
     }
     for (int cycle = 0; cycle < 3; cycle++)
-        verify_dll_cycle(dllPath);
+        verify_dll_cycle(dllPath, startEngine);
     return pbtest_done("test_abi_verge");
 }

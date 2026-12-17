@@ -8,7 +8,7 @@
 
 ## 2. C ABI Compatibility Contract
 
-All 26 exported C symbols (21 upstream + 5 Clash Verge Rev extensions) must retain identical names, calling convention (`__cdecl`), parameter types, return types, and struct layouts:
+All 26 exported C symbols (21 upstream + 5 Clash Verge Rev extensions) retain identical names, calling convention (`__cdecl`), parameter types, return types, and struct layouts:
 
 - Custom exports:
   - `ProxyBridge_ReplaceApplicationRules(const PB_APPLICATION_RULE *rules, UINT32 count)`
@@ -21,38 +21,97 @@ All 26 exported C symbols (21 upstream + 5 Clash Verge Rev extensions) must reta
   - `PB_APPLICATION_STATS`: `sizeof == 48`; offsets: `sent@0`, `received@8`, `established@16`, `failed@24`, `connect_ms@32`, `active@40`.
   - Enums: `ProxyType` (`HTTP=0, SOCKS5=1, CHAIN=2`), `RuleAction` (`PROXY=0, DIRECT=1, BLOCK=2`), `RuleProtocol` (`TCP=0, UDP=1, BOTH=2`), all 4-byte `int`.
 
-Never alter existing ABI struct layouts or function signatures; introduce new functions for any future FFI extensions.
+Never alter existing ABI struct layouts or function signatures; introduce independent new functions for any future FFI extensions.
 
-## 3. Custom Integration Points with Upstream Core
+## 3. Engine Lifecycle State Machine & Safe DLL Unload
 
-| Area | Files | Integration Details |
-|---|---|---|
-| Application Rule Engine | `Windows/src/pb_rules.c`, `pb_proxy.c` | `ProxyBridge_ReplaceApplicationRules` swaps `rules_list` atomically under `g_rules_lock`, sets `g_application_mode = TRUE`, enforces rule ID 0 = leading `DIRECT` exclusion. `usable_action()` returns `RULE_ACTION_BLOCK` (fail-closed) when a `PROXY` rule has no valid proxy config in `g_application_mode`, while unmatched apps remain `RULE_ACTION_DIRECT` and non-app mode preserves upstream `RULE_ACTION_DIRECT`. |
-| Local Port Bypass & Anti-Loopback | `Windows/src/ProxyBridge.c` | `ProxyBridge_SetLocalBypassPorts` updates lock-free `g_local_bypass_ports[8]`; combined with `is_local_host_v4/v6`, `is_proxy_server_endpoint_v4/v6`, `udp_own_port()`, and private LAN DNS (`:53`) bypass across IPv4/IPv6 TCP and UDP packet paths. `PROXY_TYPE_CHAIN` placeholder ports are excluded from local proxy port checks. |
-| Application Stats (TCP + UDP + Chains) | `Windows/src/pb_relay.c`, `pb_udp.c`, `pb_conntrack.c` | `application_stats[PB_APPLICATION_RULE_MAX_ID + 1]` tracks `sent`, `received`, `established`, `failed`, `connect_ms`, `active`. TCP counts on IOCP `relay_worker` / fallback `one_way_relay` and `connection_handler` (including `chain_tunnel` failures returning `1`). UDP counts payload bytes (`n - hdr_len`) in `pb_udp.c` `from_app()`/`to_app()`, active UDP flows via `application_udp_active()`, and drops ambiguous shared-association replies in `shared_to_app()` when `g_application_mode` is set. |
-| Lifecycle | `Windows/src/ProxyBridge.c` | `ProxyBridge_ApplicationRunning()` verifies WinDivert handle + proxy & packet threads are `STILL_ACTIVE`. `ProxyBridge_Stop()` returns `FALSE` in `g_application_mode` if worker/handler threads or active relays did not drain cleanly. |
-| CMake Core Build | `Windows/CMakeLists.txt` | Mirrors the exact core source list (`ProxyBridge.c pb_util.c pb_process.c pb_rules.c pb_proxy.c pb_dns.c pb_socks5.c pb_http.c pb_conntrack.c pb_relay.c pb_udp.c pb_sockmap.c src/core.rc`), preprocessor definitions, MSVC static CRT (`/MT`/`/MTd`), `/guard:cf`, and link libraries (`WinDivert.lib ws2_32 iphlpapi advapi32`) from `Windows/compile.ps1`. |
+Implemented in `Windows/src/ProxyBridge.c`, `pb_internal.h`, `pb_relay.c`, `pb_udp.c`, `pb_sockmap.c`, and `pb_util.c`:
 
-## 4. Local Build, ABI Check & Regression Tests
+- **State Machine (`PB_ENGINE_STATE`)**: `STOPPED` -> `STARTING` -> `RUNNING` -> `STOPPING` -> `STOPPED` | `STOP_FAILED`, serialized by `g_lifecycle_lock` (`SRWLOCK`). The worker loop flag `running` is no longer the sole lifecycle state.
+- **Partial-Init Rollback**: Any startup failure (WinDivert open, relay pool start, or thread creation) rolls back already-started resources via `engine_stop_locked()` instead of leaking handles or leaving half-started workers.
+- **Retryable `ProxyBridge_Stop()`**:
+  - Never uses `TerminateThread()`.
+  - Checks every `WaitForSingleObject()` result for packet, TCP proxy, cleanup, UDP relay, firewall, IOCP relay (`relay_pool_stop()`), and sockmap (`sockmap_stop()`) workers, plus `g_handler_threads` and `g_active_relays`.
+  - Retains handles of any timed-out worker and keeps `windivert_handle`, conntrack table, and PID cache alive until **all** workers exit.
+  - Transitions to `PB_ENGINE_STOP_FAILED` and returns `FALSE` on timeout; subsequent `ProxyBridge_Stop()` calls re-enter cleanup from `STOP_FAILED` and return `TRUE` once all remaining workers drain and shared resources are freed.
+  - `ProxyBridge_Start()` refuses to start (`FALSE`) while in `STOP_FAILED`, preventing concurrent old/new worker corruption even if the caller prematurely cleared its own `started` flag.
+- **`ProxyBridge_ApplicationRunning()`**: Returns `TRUE` only when `g_engine_state == PB_ENGINE_RUNNING`, `running == TRUE`, `windivert_handle` is valid, and packet/proxy worker handles are `STILL_ACTIVE`.
+- **DLL Unload Safety (`DllMain`)**: `DLL_PROCESS_DETACH` never blocks on thread waits or Winsock calls under the Windows Loader Lock. On process exit (`lpReserved != NULL`), OS teardown reclaims threads/memory; on explicit `FreeLibrary()` (`lpReserved == NULL`), the caller **must** ensure `ProxyBridge_Stop()` has returned `TRUE` before unloading. If `ProxyBridge_Stop()` returned `FALSE` (`STOP_FAILED`), the caller must retry `ProxyBridge_Stop()` rather than calling `FreeLibrary()`.
+
+## 4. Application-Mode Fail-Closed Policy & Cache Invalidation
+
+Implemented in `Windows/src/pb_proxy.c`, `pb_rules.c`, `pb_conntrack.c`, and `ProxyBridge.c`:
+
+| Condition (`g_application_mode == TRUE`) | Decision |
+|---|---|
+| Unmatched application | `RULE_ACTION_DIRECT` |
+| Explicit `DIRECT` rule / local bypass port / engine self / proxy endpoint | `RULE_ACTION_DIRECT` |
+| Explicit `BLOCK` rule | `RULE_ACTION_BLOCK` |
+| `PROXY` with valid, protocol-compatible proxy | `RULE_ACTION_PROXY` |
+| `PROXY` with missing/deleted proxy config | `RULE_ACTION_BLOCK` (fail-closed) |
+| `PROXY` with unsupported protocol (UDP on HTTP or CHAIN) | `RULE_ACTION_BLOCK` (fail-closed) |
+| `PROXY` with broken chain (missing hop / loop) | `RULE_ACTION_BLOCK` (fail-closed) |
+| `PROXY` where proxy connection / UDP association fails | Dropped / RST (never auto-falls back to `DIRECT`) |
+
+- Non-application mode (`g_application_mode == FALSE`) preserves upstream `RULE_ACTION_DIRECT` fallback semantics unchanged.
+- **Immediate Cache Invalidation**: `g_policy_gen` is bumped (`policy_bump_generation()`) on every rule replacement/add/edit/delete/enable/disable/move, proxy config add/edit/delete, and `ProxyBridge_SetEnabled()`. Both `CONNECTION_INFO` (UDP conntrack entries) and `UDP_DIRECT_ENTRY` stamp `g_policy_gen`; `udp_flow_validate()` and `udp_direct_cached()` evict/miss immediately upon any policy or proxy change.
+
+## 5. UDP Isolation, Open NAT & Session Identity
+
+Implemented in `Windows/src/pb_udp.c` and `pb_conntrack.c`:
+
+- **Strict Per-Session Dedicated Associations in Application Mode**:
+  - In `g_application_mode`, `pb_udp.c` **never** opens or uses the shared association (`p->shared` stays `INVALID_SOCKET`; `shared_of()` and `shared_to_app()` unconditionally refuse in app mode).
+  - Each SOCKS5 proxy pre-warms a bounded pool of `UDP_SPARE_POOL = 4` dedicated associations. On miss against a healthy proxy, `sess_new()` performs a bounded wait (`UDP_APP_WAIT_MS = 150 ms`) on `g_up_ready` while waking `assoc_worker`.
+  - When the dedicated session cap (`g_udp_max_sessions`, default `512`) is exhausted or the proxy cannot establish an association, `sess_new()` logs (rate-limited), increments `failed`, and drops the datagram — never falling back to a shared association or `DIRECT`.
+  - Because each logical UDP session owns an independent SOCKS5 UDP association, v4.4.0 **Open NAT** (replies from arbitrary remote endpoints arriving on that session's dedicated association) is fully preserved with strict cross-app isolation.
+- **Session Identity & Generation**:
+  - `CONNECTION_INFO` assigns a monotonic 64-bit `flow_id` on every `add_connection()` / `add_connection_v6()` (including overwrites on source-port reuse) and captures `rule_gen`.
+  - `pb_udp.c` `from_app()` tears down any stale session when conntrack expires (`!known`) and rotates (closes old association, opens new dedicated association) whenever `(cfg, gen, pid, rule_id, rule_gen, flow_id, app_ip)` changes. Late replies on closed associations are discarded because their dedicated UDP socket is already closed.
+  - `udp_flow_acct()` verifies `flow_id` before crediting bytes so late packets never pollute a reused source port.
+
+## 6. Unified TCP/UDP Application Statistics & Concurrency
+
+Implemented in `Windows/src/pb_relay.c`, `pb_udp.c`, `pb_conntrack.c`, and `pb_rules.c`:
+
+- **Semantics of `PB_APPLICATION_STATS`** (unchanged 48-byte ABI):
+  - `sent` / `received`: Payload bytes successfully handed off to the transport layer (`WSASend` completion / `send_all` success for TCP; `sendto == n` minus SOCKS5 UDP header `hdr_len` for UDP). `sendto()` success indicates local socket acceptance, not guaranteed remote delivery. Multi-hop proxy chains (`chain_tunnel`) count payload once on the final app-to-first-hop stream (no per-hop duplication).
+  - `established`: Completed TCP proxy handshakes plus newly opened dedicated UDP sessions.
+  - `active`: Real-time active TCP relays + active UDP sessions tracked via paired open/close hooks (`s->stats_opened` one-shot guard on `UDP_SESSION`, `refs == 0` guard on IOCP `RELAY_CONN`, single close on TCP blocking fallback). Replaces the former 30-second conntrack scan heuristic (`application_udp_active()` removed). Decrements are CAS-clamped at `0` (cannot underflow).
+  - `failed`: Connection/session establishment failures only (TCP proxy/chain handshake failures, UDP association unavailability or pool exhaustion). Individual UDP datagram `sendto()` errors are tracked in a separate internal counter (`udp_send_failed`) and never inflate `PB_APPLICATION_STATS.failed`.
+  - `connect_ms`: Cumulative proxy connection / SOCKS5 `UDP ASSOCIATE` setup latency in milliseconds (proxy handshake time, not true end-to-end network RTT).
+- **Concurrency, Alignment & Rule-ID Reuse**:
+  - `APPLICATION_COUNTERS` is `__declspec(align(8))` for 32-bit x86 `Interlocked*64` safety.
+  - Synchronized by `SRWLOCK g_app_stats_lock`: data-plane updates and `ProxyBridge_GetApplicationStats()` hold the shared lock (full reader/writer concurrency), while `application_stats_on_rules_replaced()` acquires exclusive access before swapping `rules_list`.
+  - Normal in-place rule updates (rule ID remains present) preserve counters and `gen`. Removing a rule marks it `retired` while keeping final stats readable. Re-adding a previously `retired` rule ID resets its counters to `0` and bumps `gen`; late-closing TCP/UDP flows carrying the old `rule_gen` are ignored (rate-limited `[STATS]` log).
+
+## 7. Local Build, ABI Check & Regression Tests
 
 ```powershell
 # Standalone CMake Core DLL build (matches Clash Verge Rev integration)
 cmake -S Windows -B build\verge-cmake-release -G Ninja -DCMAKE_BUILD_TYPE=Release -DWINDIVERT_ROOT=C:/WinDivert-2.2.2-A
 cmake --build build\verge-cmake-release
 
-# Verify DLL export symbols
+# Verify DLL export symbols (exact 26 exports)
 dumpbin /exports build\verge-cmake-release\ProxyBridgeCore.dll
 
-# Full unit + ABI + static checks suite (19 test programs)
+# Full native Windows build (Core DLL, GUI, CLI, Service)
 Push-Location Windows
-.\tests\run_tests.ps1
+.\compile.ps1 -NoSign
 Pop-Location
+
+# Full non-admin unit + ABI + lifecycle + UDP + rules + stats + static checks suite (20 test programs)
+powershell -ExecutionPolicy Bypass -File Windows\tests\run_tests.ps1
+
+# Optional isolated real-engine lifecycle test (requires Administrator + WinDivert; do NOT run alongside a live ProxyBridgeSvc)
+# test_abi_verge.exe C:\path\to\ProxyBridgeCore.dll --start-engine
 ```
 
-## 5. Checklist for Future Upstream Upgrades
+## 8. Checklist for Future Upstream Upgrades
 
 1. Sync `Windows/CMakeLists.txt` source list, defines, and link libraries with any new files in `Windows/compile.ps1`.
-2. Re-verify `usable_action()` fail-closed behavior in `g_application_mode` and ensure unmatched apps still default to `DIRECT`.
-3. Re-verify `ProxyBridge.c` bypasses `g_local_bypass_ports` and local proxy ports on ALL IPv4/IPv6 TCP and UDP paths alongside upstream `udp_own_port()`.
-4. Re-verify `pb_udp.c` and `pb_relay.c` call `application_bytes`, `application_connected`, `application_failed`, `application_closed`, and preserve shared-UDP ambiguous-reply drop in `g_application_mode`.
-5. Run CMake Release + Debug builds, `dumpbin /exports`, `test_abi_verge`, `run_tests.ps1`, and MSVC `/analyze` before updating Clash Verge Rev's submodule pointer.
+2. Preserve `PB_ENGINE_STATE`, `g_lifecycle_lock`, retryable `engine_stop_locked()`, `connect_with_timeout_cancel(&running)`, and Loader-Lock-safe `DllMain`.
+3. Re-verify `usable_action()` fail-closed behavior in `g_application_mode` (missing proxy, unsupported UDP protocol, broken chain) and `policy_bump_generation()` cache invalidation.
+4. Re-verify `pb_udp.c` never opens/uses shared associations in `g_application_mode`, preserves dedicated Open NAT + session identity rotation, and routes UDP session open/close/bytes/send-fail to `application_udp_*`.
+5. Re-verify `ProxyBridge_c` bypasses `g_local_bypass_ports` and local proxy ports across all IPv4/IPv6 TCP and UDP paths alongside upstream `udp_own_port()`.
+6. Run CMake Release + Debug builds, `dumpbin /exports`, `test_abi_verge` (against built DLLs), full `run_tests.ps1`, and MSVC `/analyze` before updating Clash Verge Rev's submodule pointer.
