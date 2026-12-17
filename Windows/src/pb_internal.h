@@ -130,6 +130,7 @@ typedef struct {
 typedef struct {
     SOCKET from_socket;
     SOCKET to_socket;
+    DWORD  pid;
 } TRANSFER_CONFIG;
 
 // Two-thread bidirectional relay: each direction runs in its own thread so
@@ -138,12 +139,14 @@ typedef struct {
     SOCKET sock_client;   // app-side socket
     SOCKET sock_proxy;    // proxy-side socket
     volatile LONG refs;   // ref-count; last thread out closes both sockets
+    DWORD  pid;
 } RELAY_PAIR;
 
 typedef struct {
     RELAY_PAIR *pair;
     SOCKET from;
     SOCKET to;
+    BOOL upload;
 } ONE_WAY_CONFIG;
 
 typedef struct LOGGED_CONNECTION {

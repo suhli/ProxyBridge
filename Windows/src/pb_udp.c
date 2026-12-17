@@ -33,6 +33,7 @@ typedef struct UDP_SESSION {
     UDP_ASSOC a;                     // own association; a.udp == INVALID_SOCKET: rides the shared one
     UINT8 last[22];                  // shared only: header of the last datagram sent, to match the replies
     ULONGLONG seen;
+    BOOL stats_opened;
     BOOL dead;
     struct UDP_SESSION *next, *rnext;   // rnext: the list of sessions on a shared association
 } UDP_SESSION;
@@ -241,7 +242,11 @@ static void sess_close(UDP_SESSION *s)
     if (s->a.udp != INVALID_SOCKET) g_own_n--;
     else { for (pp = &g_riders; *pp != s; pp = &(*pp)->rnext) {} *pp = s->rnext; }
     assoc_close(&s->a);
-    pid_stats_conn_close(s->pid);
+    if (s->stats_opened)
+    {
+        s->stats_opened = FALSE;
+        pid_stats_conn_close(s->pid);
+    }
     s->dead = TRUE;
     s->next = g_dead; g_dead = s;    // freed when the poll set is rebuilt: it may still have entries in this round
     g_dirty = TRUE;
@@ -271,6 +276,7 @@ static UDP_SESSION *sess_new(UINT16 port, BOOL v6, const PROXY_CONFIG *c, DWORD 
     if (s->a.udp == INVALID_SOCKET) { s->rnext = g_riders; g_riders = s; }
     UDP_SESSION **b = sess_bucket(port, v6);
     s->next = *b; *b = s;
+    s->stats_opened = TRUE;
     pid_stats_conn_open(s->pid);
     g_dirty = TRUE;
     return s;

@@ -356,9 +356,12 @@ static DWORD WINAPI connection_handler_impl(LPVOID arg)
 
     transfer_config->from_socket = client_sock;
     transfer_config->to_socket = socks_sock;
+    transfer_config->pid = meta.pid;
 
+    pid_stats_conn_open(meta.pid);
     // both transfer in current thread
     transfer_handler((LPVOID)transfer_config);
+    pid_stats_conn_close(meta.pid);
 
     // Sockets already closed in transfer_handler!
 
@@ -378,6 +381,7 @@ DWORD WINAPI one_way_relay(LPVOID arg)
     RELAY_PAIR *pair = cfg->pair;
     SOCKET from = cfg->from;
     SOCKET to   = cfg->to;
+    BOOL upload = cfg->upload;
     free(cfg);
 
     char *buf = (char *)malloc(131072);  // 128 KB per-direction buffer
@@ -388,6 +392,7 @@ DWORD WINAPI one_way_relay(LPVOID arg)
         {
             if (send_all(to, buf, len) == SOCKET_ERROR)
                 break;
+            pid_stats_add_bytes(pair->pid, upload ? (uint64_t)len : 0, upload ? 0 : (uint64_t)len);
         }
         free(buf);
     }
@@ -418,6 +423,7 @@ DWORD WINAPI transfer_handler(LPVOID arg)
     TRANSFER_CONFIG *config = (TRANSFER_CONFIG *)arg;
     SOCKET sock_client = config->from_socket;
     SOCKET sock_proxy  = config->to_socket;
+    DWORD  pid         = config->pid;
     free(config);
 
     RELAY_PAIR *pair = (RELAY_PAIR *)malloc(sizeof(RELAY_PAIR));
@@ -430,6 +436,7 @@ DWORD WINAPI transfer_handler(LPVOID arg)
     pair->sock_client = sock_client;
     pair->sock_proxy  = sock_proxy;
     pair->refs        = 2;
+    pair->pid         = pid;
 
     // Upload: client 鈫?proxy  (dedicated thread - may block on slow proxy send)
     ONE_WAY_CONFIG *up = (ONE_WAY_CONFIG *)malloc(sizeof(ONE_WAY_CONFIG));
@@ -446,8 +453,8 @@ DWORD WINAPI transfer_handler(LPVOID arg)
         return 1;
     }
 
-    up->pair = pair;  up->from = sock_client;  up->to = sock_proxy;
-    dn->pair = pair;  dn->from = sock_proxy;   dn->to = sock_client;
+    up->pair = pair;  up->from = sock_client;  up->to = sock_proxy;  up->upload = TRUE;
+    dn->pair = pair;  dn->from = sock_proxy;   dn->to = sock_client; dn->upload = FALSE;
 
     // Spawn the upload relay in its own thread.
     HANDLE upload_thread = CreateThread(NULL, 0, one_way_relay, up, 0, NULL);

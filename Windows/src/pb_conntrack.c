@@ -135,7 +135,7 @@ BOOL get_connection_full_v6_x(UINT16 src_port, BOOL is_udp, UINT8 dest_ip6[16], 
             if (proxy_config_id != NULL) *proxy_config_id = conn->proxy_config_id;
             if (pid != NULL) *pid = conn->pid;
             if (rule_id != NULL) *rule_id = conn->rule_id;
-            if (acct_up) { InterlockedExchangeAdd64(&conn->up_bytes, (LONG64)acct_up); pid_stats_add_bytes(conn->pid, acct_up, 0); }
+            if (acct_up) InterlockedExchangeAdd64(&conn->up_bytes, (LONG64)acct_up);
             InterlockedExchange64((LONGLONG volatile*)&conn->last_activity, (LONGLONG)GetTickCount64());
             found = TRUE;
             break;
@@ -149,7 +149,6 @@ BOOL get_connection_full_v6_x(UINT16 src_port, BOOL is_udp, UINT8 dest_ip6[16], 
 BOOL udp_flow_get(UINT16 port, BOOL is_ipv6, UINT32 up, UINT32 down, UINT32 *proxy_config_id, DWORD *pid, UINT64 *flow_id, UINT8 app_ip[16])
 {
     BOOL found = FALSE;
-    DWORD stat_pid = 0;
     AcquireSRWLockShared(&lock);
     for (CONNECTION_INFO *c = connection_hash_table[port % CONNECTION_HASH_SIZE]; c != NULL; c = c->next)
     {
@@ -157,7 +156,6 @@ BOOL udp_flow_get(UINT16 port, BOOL is_ipv6, UINT32 up, UINT32 down, UINT32 *pro
         if (proxy_config_id != NULL) *proxy_config_id = c->proxy_config_id;
         if (pid != NULL) *pid = c->pid;
         if (flow_id != NULL) *flow_id = c->flow_id;
-        stat_pid = c->pid;
         if (app_ip != NULL) { if (is_ipv6) memcpy(app_ip, c->src_ip6, 16); else memcpy(app_ip, &c->src_ip, 4); }
         if (up) InterlockedExchangeAdd64(&c->up_bytes, (LONG64)up);
         if (down) InterlockedExchangeAdd64(&c->down_bytes, (LONG64)down);
@@ -166,8 +164,6 @@ BOOL udp_flow_get(UINT16 port, BOOL is_ipv6, UINT32 up, UINT32 down, UINT32 *pro
         break;
     }
     ReleaseSRWLockShared(&lock);
-    if (found && (up || down))
-        pid_stats_add_bytes(stat_pid, up, down);
     return found;
 }
 
@@ -333,7 +329,7 @@ BOOL get_connection_full_x(UINT16 src_port, BOOL is_udp, UINT32 *dest_ip, UINT16
             if (proxy_config_id != NULL) *proxy_config_id = conn->proxy_config_id;
             if (pid != NULL) *pid = conn->pid;
             if (rule_id != NULL) *rule_id = conn->rule_id;
-            if (acct_up) { InterlockedExchangeAdd64(&conn->up_bytes, (LONG64)acct_up); pid_stats_add_bytes(conn->pid, acct_up, 0); }
+            if (acct_up) InterlockedExchangeAdd64(&conn->up_bytes, (LONG64)acct_up);
             InterlockedExchange64((LONGLONG volatile*)&conn->last_activity, (LONGLONG)GetTickCount64());
             found = TRUE;
             break;
