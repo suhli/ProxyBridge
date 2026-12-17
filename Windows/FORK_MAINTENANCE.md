@@ -8,7 +8,7 @@
 
 ## 2. C ABI Compatibility Contract
 
-All 26 exported C symbols (21 upstream + 5 Clash Verge Rev extensions) retain identical names, calling convention (`__cdecl`), parameter types, return types, and struct layouts:
+All 26 existing exported C symbols (21 upstream + 5 Clash Verge Rev extensions) retain identical names, calling convention (`__cdecl`), parameter types, return types, and struct layouts. Round 2 adds one backward-compatible query export (`ProxyBridge_GetEngineState(void)` -> `int`: `0=STOPPED..4=STOP_FAILED`, total 27 exports) without altering any existing export or FFI struct:
 
 - Custom exports:
   - `ProxyBridge_ReplaceApplicationRules(const PB_APPLICATION_RULE *rules, UINT32 count)`
@@ -65,10 +65,13 @@ Implemented in `Windows/src/pb_udp.c` and `pb_conntrack.c`:
   - Each SOCKS5 proxy pre-warms a bounded pool of `UDP_SPARE_POOL = 4` dedicated associations. On miss against a healthy proxy, `sess_new()` performs a bounded wait (`UDP_APP_WAIT_MS = 150 ms`) on `g_up_ready` while waking `assoc_worker`.
   - When the dedicated session cap (`g_udp_max_sessions`, default `512`) is exhausted or the proxy cannot establish an association, `sess_new()` logs (rate-limited), increments `failed`, and drops the datagram — never falling back to a shared association or `DIRECT`.
   - Because each logical UDP session owns an independent SOCKS5 UDP association, v4.4.0 **Open NAT** (replies from arbitrary remote endpoints arriving on that session's dedicated association) is fully preserved with strict cross-app isolation.
-- **Session Identity & Generation**:
-  - `CONNECTION_INFO` assigns a monotonic 64-bit `flow_id` on every `add_connection()` / `add_connection_v6()` (including overwrites on source-port reuse) and captures `rule_gen`.
-  - `pb_udp.c` `from_app()` tears down any stale session when conntrack expires (`!known`) and rotates (closes old association, opens new dedicated association) whenever `(cfg, gen, pid, rule_id, rule_gen, flow_id, app_ip)` changes. Late replies on closed associations are discarded because their dedicated UDP socket is already closed.
-  - `udp_flow_acct()` verifies `flow_id` before crediting bytes so late packets never pollute a reused source port.
+- **Session Identity, WinDivert SOCKET Layer Lifecycle & Retargeting**:
+  - `pb_sockmap.c` subscribes to WinDivert `WINDIVERT_LAYER_SOCKET` (`"event == CONNECT or (udp and (event == BIND or event == CLOSE))"`), maintaining an O(1) active UDP socket table keyed by `(port, is_ipv6)` with WFP kernel `EndpointId`, `ProcessId`, `local_ip`, wildcard flag, and per-`(port, is_ipv6)` monotonic `sock_gen`.
+  - On UDP `BIND`/`CONNECT` (new socket) or `CLOSE`, `sockmap_process_udp_event()` immediately evicts stale UDP conntrack entries (`udp_conntrack_invalidate_socket`), invalidates `UDP_DIRECT` cache entries via atomic `sock_gen` bump, clears cached UDP PIDs (`remove_cached_pid_port`), and bumps `g_udp_inval_seq` + wakes `udp_relay_server` to tear down stale UDP sessions and dedicated SOCKS5 associations immediately (even before a new socket on the same port sends any packet).
+  - `to_app()` re-validates `udp_flow_is_alive()` and `sockmap_udp_is_valid()` **before** every `sendto()`, dropping late replies from closed or reused sockets and closing their associations without delivering or crediting stats.
+  - `udp_flow_validate()` verifies local `src_ip`, `policy_gen`, `sockmap_udp_is_valid()`, idle TTL, and exact destination match. On **destination retarget**, the fast path returns `FALSE` so `ProxyBridge.c` re-evaluates target host/port/domain rules and localhost/multicast/DHCP/bypass overrides; if the same live socket (`endpoint_id != 0`) matches `PROXY` with the exact same proxy and rule, `add_connection()` preserves `flow_id` so Open NAT remains unbroken.
+  - `UDP_DIRECT` cache keys on `(local_ip, dest_ip, src_port, dst_port, is_ipv6, policy_gen, sock_gen, endpoint_id)` so local IP changes, policy updates, or socket close/reuse immediately miss.
+  - **Platform Limitation**: UDP sockets already bound *before* `WinDivertOpen(..., WINDIVERT_LAYER_SOCKET, ...)` start with `endpoint_id == 0`; any subsequent `CLOSE` or new `BIND` on that `(port, is_ipv6)` still bumps `sock_gen` and invalidates caches immediately. If the WinDivert SOCKET layer fails to open, ownership lookup gracefully falls back to `GetExtendedUdpTable` (and rapid same-PID port reuse without socket-close events falls back to idle TTL / `flow_id` rotation on next send).
 
 ## 6. Unified TCP/UDP Application Statistics & Concurrency
 
@@ -82,7 +85,7 @@ Implemented in `Windows/src/pb_relay.c`, `pb_udp.c`, `pb_conntrack.c`, and `pb_r
   - `connect_ms`: Cumulative proxy connection / SOCKS5 `UDP ASSOCIATE` setup latency in milliseconds (proxy handshake time, not true end-to-end network RTT).
 - **Concurrency, Alignment & Rule-ID Reuse**:
   - `APPLICATION_COUNTERS` is `__declspec(align(8))` for 32-bit x86 `Interlocked*64` safety.
-  - Synchronized by `SRWLOCK g_app_stats_lock`: data-plane updates and `ProxyBridge_GetApplicationStats()` hold the shared lock (full reader/writer concurrency), while `application_stats_on_rules_replaced()` acquires exclusive access before swapping `rules_list`.
+  - Synchronized by `SRWLOCK g_app_stats_lock` under strict lock ordering `g_rules_lock` -> `g_app_stats_lock` (never reversed): `ProxyBridge_ReplaceApplicationRules()` updates stats generations and stamps each `PROCESS_RULE.rule_gen` **inside `g_rules_lock` Exclusive** before swapping `rules_list`, while packet threads capture `(g_tl_rule_id, g_tl_rule_gen)` together under `g_rules_lock` Shared — preventing any mixed observation of old rules with new stats generations.
   - Normal in-place rule updates (rule ID remains present) preserve counters and `gen`. Removing a rule marks it `retired` while keeping final stats readable. Re-adding a previously `retired` rule ID resets its counters to `0` and bumps `gen`; late-closing TCP/UDP flows carrying the old `rule_gen` are ignored (rate-limited `[STATS]` log).
 
 ## 7. Local Build, ABI Check & Regression Tests
@@ -92,7 +95,7 @@ Implemented in `Windows/src/pb_relay.c`, `pb_udp.c`, `pb_conntrack.c`, and `pb_r
 cmake -S Windows -B build\verge-cmake-release -G Ninja -DCMAKE_BUILD_TYPE=Release -DWINDIVERT_ROOT=C:/WinDivert-2.2.2-A
 cmake --build build\verge-cmake-release
 
-# Verify DLL export symbols (exact 26 exports)
+# Verify DLL export symbols (26 existing exports + ProxyBridge_GetEngineState = 27 exports)
 dumpbin /exports build\verge-cmake-release\ProxyBridgeCore.dll
 
 # Full native Windows build (Core DLL, GUI, CLI, Service)
