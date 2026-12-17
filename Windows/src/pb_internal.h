@@ -112,6 +112,7 @@ typedef struct CONNECTION_INFO {
     DWORD  pid;                        // owning process (shown in the live connections view)
     UINT32 rule_id;                    // rule that matched (live connections view)
     LONG   policy_gen;                 // g_policy_gen when this entry was recorded (stale UDP flows re-evaluate on policy change)
+    UINT64 flow_id;                    // monotonic identity bumped on every add/overwrite (prevents stale port-reuse attribution)
     volatile LONG64 up_bytes;          // UDP: payload bytes app -> proxy
     volatile LONG64 down_bytes;        // UDP: payload bytes proxy -> app
 } CONNECTION_INFO;
@@ -373,9 +374,11 @@ int http_connect(SOCKET s, UINT32 dest_ip, UINT16 dest_port, const PROXY_CONFIG 
 void add_connection(UINT16 src_port, BOOL is_udp, UINT32 src_ip, UINT32 dest_ip, UINT16 dest_port, UINT32 proxy_config_id, DWORD pid, UINT32 rule_id);
 void add_connection_v6(UINT16 src_port, BOOL is_udp, const UINT8 src_ip6[16], const UINT8 dest_ip6[16], UINT16 dest_port, UINT32 proxy_config_id, DWORD pid, UINT32 rule_id);
 BOOL get_connection_full_v6(UINT16 src_port, BOOL is_udp, UINT8 dest_ip6[16], UINT16 *dest_port, UINT32 *proxy_config_id);
-// The UDP relay's view of a proxied UDP flow (by local port and family): its proxy, owner, rule id and the app's own address
-// (any out pointer may be NULL). Adds the payload bytes sent / received and keeps the flow alive, in one lookup.
-BOOL udp_flow_get(UINT16 port, BOOL is_ipv6, UINT32 up, UINT32 down, UINT32 *proxy_config_id, DWORD *pid, UINT32 *rule_id, UINT8 app_ip[16]);
+// The UDP relay's view of a proxied UDP flow (by local port and family): its proxy, owner, rule id, flow_id and the app's own address
+// (any out pointer may be NULL). Adds optional payload bytes sent / received and keeps the flow alive.
+BOOL udp_flow_get(UINT16 port, BOOL is_ipv6, UINT32 up, UINT32 down, UINT32 *proxy_config_id, DWORD *pid, UINT32 *rule_id, UINT64 *flow_id, UINT8 app_ip[16]);
+// Credits payload bytes to a tracked UDP flow only if its flow_id still matches (prevents late replies polluting a reused port).
+BOOL udp_flow_acct(UINT16 port, BOOL is_ipv6, UINT64 flow_id, UINT32 up, UINT32 down);
 // UDP flow validation for the app->relay redirect. A UDP "connection" is keyed by source port
 // only, so it must be re-checked on every datagram: (a) if the destination changed (a socket
 // that moves to another server, e.g. a voice call migrating) the entry is retargeted, and
@@ -423,6 +426,8 @@ void clear_logged_connections(void);
 // ---- pb_udp.c ----
 DWORD WINAPI udp_relay_server(LPVOID arg);
 void udp_relay_wake(void);
+extern int g_udp_max_sessions;         // configurable cap on dedicated UDP sessions (default 512)
+extern DWORD g_udp_session_idle_ms;    // configurable idle eviction timeout (default 60000 ms)
 // The SOCKS5 UDP header that rides inside a redirected datagram (ip4 or ip6 is NULL). FALSE: drop the packet.
 BOOL udp_hdr_insert(UINT8 *pkt, UINT *len, PWINDIVERT_IPHDR ip4, PWINDIVERT_IPV6HDR ip6, PWINDIVERT_UDPHDR udp);
 BOOL udp_hdr_strip(UINT8 *pkt, UINT *len, PWINDIVERT_IPHDR ip4, PWINDIVERT_IPV6HDR ip6, PWINDIVERT_UDPHDR udp);

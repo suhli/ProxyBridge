@@ -9,16 +9,23 @@
 // none is ready rides the proxy's shared association for its whole life (replies are then matched to the address it
 // sent to last, the behaviour before #182).
 
-#define UDP_MAX_SESSIONS    512      // sockets with their own association; more still work, on the shared one
+#define UDP_MAX_SESSIONS    512      // sockets with their own association; in application mode, hard cap (no shared fallback)
+#define UDP_SPARE_POOL      4        // pre-warmed dedicated spares per proxy in application mode (1 in standard mode)
+#define UDP_APP_WAIT_MS     150      // bounded wait for a dedicated association refill in application mode
 #define UDP_SESSION_IDLE_MS 60000
 #define UDP_SESS_BUCKETS    1024
 #define UDP_POLL_MAX        (2 + 2 * MAX_PROXY_CONFIGS + 2 * UDP_MAX_SESSIONS)
+
+int   g_udp_max_sessions    = UDP_MAX_SESSIONS;
+DWORD g_udp_session_idle_ms = UDP_SESSION_IDLE_MS;
 
 typedef struct { SOCKET ctrl, udp; struct sockaddr_in relay; UINT32 proxy_ip; UINT16 port; } UDP_ASSOC;
 
 typedef struct {
     UINT32 id, gen;                  // proxy config and its version; id 0 = free slot
-    UDP_ASSOC shared, spare;         // spare: the next new socket's own association
+    UDP_ASSOC shared;                // standard mode only; never opened/used in g_application_mode
+    UDP_ASSOC spares[UDP_SPARE_POOL];
+    int spare_n;                     // number of ready spares in spares[0..spare_n-1]
     SOCKET polled;                   // relay only: the shared socket in the current poll set
     ULONGLONG retry_at; int fails;
 } UDP_PROXY;
@@ -26,8 +33,9 @@ typedef struct {
 typedef struct UDP_SESSION {
     UINT16 port; BOOL v6;            // the app socket
     UINT8 app_ip[16];
+    UINT64 flow_id;                  // conntrack flow generation (rotates on port reuse / socket reopen)
     UINT32 cfg, gen, rule_id; DWORD pid;
-    UDP_ASSOC a;                     // own association; a.udp == INVALID_SOCKET: rides the shared one
+    UDP_ASSOC a;                     // own association; a.udp == INVALID_SOCKET: rides the shared one (standard mode only)
     UINT8 last[22];                  // shared only: header of the last datagram sent, to match the replies
     ULONGLONG seen;
     BOOL dead;
@@ -175,22 +183,61 @@ static UDP_PROXY *up_find(UINT32 id)
     return NULL;
 }
 
-// The worker keeps a shared and a spare association ready for every SOCKS5 proxy that a UDP rule uses.
+static void up_close_all(UDP_PROXY *p)
+{
+    assoc_close(&p->shared);
+    for (int k = 0; k < p->spare_n; k++) assoc_close(&p->spares[k]);
+    p->spare_n = 0;
+    for (int k = 0; k < UDP_SPARE_POOL; k++) p->spares[k].ctrl = p->spares[k].udp = INVALID_SOCKET;
+    p->polled = INVALID_SOCKET;
+}
+
+static ULONGLONG g_udp_diag_last_tick = 0;
+static void udp_log_ratelimited(const char *fmt, UINT32 a, UINT32 b)
+{
+    ULONGLONG now = GetTickCount64();
+    if (g_udp_diag_last_tick == 0 || now - g_udp_diag_last_tick >= 5000)
+    {
+        g_udp_diag_last_tick = now;
+        log_message(fmt, (unsigned)a, (unsigned)b);
+    }
+}
+
+// The worker keeps dedicated spares ready (and a shared association in standard mode only) for every SOCKS5 proxy a UDP rule uses.
 static void worker_fill(const PROXY_CONFIG *c, BOOL spare)
 {
     UDP_ASSOC a;
     BOOL got = assoc_open(c, &a), first_fail = FALSE;
     EnterCriticalSection(&g_up_cs);
     UDP_PROXY *p = up_find(c->config_id);
-    UDP_ASSOC *slot = (p && p->gen == c->gen) ? (spare ? &p->spare : &p->shared) : NULL;
-    if (got && slot && slot->udp == INVALID_SOCKET) { *slot = a; got = FALSE; p->fails = 0; }
+    if (got && p && p->gen == c->gen)
+    {
+        if (spare)
+        {
+            int want = g_application_mode ? UDP_SPARE_POOL : 1;
+            if (p->spare_n < want)
+            {
+                p->spares[p->spare_n++] = a;
+                got = FALSE;
+                p->fails = 0;
+                if (g_up_ready != NULL) SetEvent(g_up_ready);
+            }
+        }
+        else if (!g_application_mode && p->shared.udp == INVALID_SOCKET)
+        {
+            p->shared = a;
+            got = FALSE;
+            p->fails = 0;
+        }
+    }
     else if (!got && p)
     {
         first_fail = (p->fails++ == 0);
         p->retry_at = GetTickCount64() + (1000ull << (p->fails < 5 ? p->fails : 5));   // 2 s .. 32 s
+        if (g_up_ready != NULL) SetEvent(g_up_ready);
     }
     LeaveCriticalSection(&g_up_cs);
-    if (got) assoc_close(&a);   // the proxy changed meanwhile
+    if (got) assoc_close(&a);   // the proxy changed or pool filled meanwhile
     if (first_fail) log_message("[UDP] UDP ASSOCIATE with %s:%d failed, retrying", c->host, c->port);
 }
 
@@ -204,19 +251,31 @@ static DWORD WINAPI assoc_worker(LPVOID arg)
         {
             PROXY_CONFIG c = g_proxy_configs[i];   // a copy: the API thread may edit or delete it meanwhile
             if (c.type != PROXY_TYPE_SOCKS5 || !is_proxy_config_used_for_udp(c.config_id)) continue;
+            BOOL app_mode = g_application_mode;
+            int want_spares = app_mode ? UDP_SPARE_POOL : 1;
             EnterCriticalSection(&g_up_cs);
             UDP_PROXY *p = up_find(c.config_id);
             if (!p && (p = up_find(0)) != NULL)
             {
                 memset(p, 0, sizeof(*p));
                 p->id = c.config_id; p->gen = c.gen;
-                p->shared.ctrl = p->shared.udp = p->spare.ctrl = p->spare.udp = p->polled = INVALID_SOCKET;
+                p->shared.ctrl = p->shared.udp = p->polled = INVALID_SOCKET;
+                for (int k = 0; k < UDP_SPARE_POOL; k++) p->spares[k].ctrl = p->spares[k].udp = INVALID_SOCKET;
             }
             BOOL go = p && p->gen == c.gen && GetTickCount64() >= p->retry_at;
-            BOOL sh = go && p->shared.udp == INVALID_SOCKET, sp = go && p->spare.udp == INVALID_SOCKET;
+            BOOL sh = go && !app_mode && p->shared.udp == INVALID_SOCKET;
+            int need_sp = (go && p->spare_n < want_spares) ? (want_spares - p->spare_n) : 0;
             LeaveCriticalSection(&g_up_cs);
             if (sh) worker_fill(&c, FALSE);
-            if (sp) worker_fill(&c, TRUE);
+            for (int k = 0; k < need_sp && running; k++)
+            {
+                worker_fill(&c, TRUE);
+                EnterCriticalSection(&g_up_cs);
+                p = up_find(c.config_id);
+                BOOL failed = (p == NULL || p->fails > 0 || p->gen != c.gen);
+                LeaveCriticalSection(&g_up_cs);
+                if (failed) break;
+            }
         }
     }
     return 0;
@@ -234,6 +293,7 @@ static UDP_SESSION *sess_find(UINT16 port, BOOL v6)
 
 static void sess_close(UDP_SESSION *s)
 {
+    if (s->dead) return;
     UDP_SESSION **pp = sess_bucket(s->port, s->v6);
     while (*pp != s) pp = &(*pp)->next;
     *pp = s->next;
@@ -245,28 +305,80 @@ static void sess_close(UDP_SESSION *s)
     g_dirty = TRUE;
 }
 
-static UDP_SESSION *sess_new(UINT16 port, BOOL v6, const PROXY_CONFIG *c, DWORD pid, UINT32 rule_id, const UINT8 app_ip[16])
+static BOOL pop_live_spare(UINT32 cfg, UINT32 gen, UDP_ASSOC *out, BOOL *proxy_failed)
 {
-    UDP_SESSION *s = (UDP_SESSION *)calloc(1, sizeof(*s));
-    if (s == NULL) return NULL;
-    s->port = port; s->v6 = v6; s->cfg = c->config_id; s->gen = c->gen; s->rule_id = rule_id; s->pid = pid;
-    memcpy(s->app_ip, app_ip, 16);
-    s->a.ctrl = s->a.udp = INVALID_SOCKET;
-    if (g_own_n < UDP_MAX_SESSIONS)
+    *proxy_failed = FALSE;
+    out->ctrl = out->udp = INVALID_SOCKET;
+    for (;;)
     {
+        UDP_ASSOC cand = { INVALID_SOCKET, INVALID_SOCKET, {0}, 0, 0 };
         EnterCriticalSection(&g_up_cs);
-        UDP_PROXY *p = up_find(s->cfg);
-        if (p && p->gen == s->gen && p->spare.udp != INVALID_SOCKET)
+        UDP_PROXY *p = up_find(cfg);
+        if (p && p->gen == gen)
         {
-            s->a = p->spare;
-            p->spare.ctrl = p->spare.udp = INVALID_SOCKET;
+            if (p->fails > 0) *proxy_failed = TRUE;
+            if (p->spare_n > 0)
+            {
+                cand = p->spares[--p->spare_n];
+                p->spares[p->spare_n].ctrl = p->spares[p->spare_n].udp = INVALID_SOCKET;
+            }
         }
         LeaveCriticalSection(&g_up_cs);
-        SetEvent(g_up_wake);   // refill the spare
-        if (s->a.udp != INVALID_SOCKET && !ctrl_alive(s->a.ctrl)) assoc_close(&s->a);   // the proxy dropped the idle spare
-        if (s->a.udp != INVALID_SOCKET) g_own_n++;
+        if (cand.udp == INVALID_SOCKET) return FALSE;
+        if (ctrl_alive(cand.ctrl)) { *out = cand; return TRUE; }
+        assoc_close(&cand);   // proxy closed the idle spare: discard and try the next one
     }
-    if (s->a.udp == INVALID_SOCKET) { s->rnext = g_riders; g_riders = s; }
+}
+
+static UDP_SESSION *sess_new(UINT16 port, BOOL v6, const PROXY_CONFIG *c, DWORD pid, UINT32 rule_id, UINT64 flow_id, const UINT8 app_ip[16])
+{
+    BOOL app_mode = g_application_mode;
+    int cap = g_udp_max_sessions;
+    if (cap <= 0 || cap > UDP_MAX_SESSIONS) cap = UDP_MAX_SESSIONS;
+
+    UDP_ASSOC own = { INVALID_SOCKET, INVALID_SOCKET, {0}, 0, 0 };
+    if (g_own_n < cap)
+    {
+        BOOL pfail = FALSE;
+        if (!pop_live_spare(c->config_id, c->gen, &own, &pfail) && app_mode && !pfail && running)
+        {
+            // Application mode requires a dedicated association for strict cross-app isolation.
+            // Briefly wait for assoc_worker to open one when the proxy is healthy.
+            if (g_up_ready != NULL) ResetEvent(g_up_ready);
+            SetEvent(g_up_wake);
+            ULONGLONG deadline = GetTickCount64() + UDP_APP_WAIT_MS;
+            while (running && GetTickCount64() < deadline)
+            {
+                ULONGLONG rem = deadline - GetTickCount64();
+                if (g_up_ready != NULL) WaitForSingleObject(g_up_ready, (DWORD)(rem > 25 ? 25 : rem));
+                else Sleep(10);
+                if (pop_live_spare(c->config_id, c->gen, &own, &pfail) || pfail) break;
+            }
+        }
+        SetEvent(g_up_wake);   // keep the spare pool topped up
+    }
+    else if (app_mode)
+    {
+        udp_log_ratelimited("[UDP] Association pool exhausted (%u/%u); refusing shared fallback in application mode",
+                            (UINT32)g_own_n, (UINT32)cap);
+        return NULL;
+    }
+
+    if (own.udp == INVALID_SOCKET && app_mode)
+    {
+        udp_log_ratelimited("[UDP] Dedicated association unavailable for proxy %u (active=%u); dropping in application mode",
+                            c->config_id, (UINT32)g_own_n);
+        return NULL;
+    }
+
+    UDP_SESSION *s = (UDP_SESSION *)calloc(1, sizeof(*s));
+    if (s == NULL) { assoc_close(&own); return NULL; }
+    s->port = port; s->v6 = v6; s->cfg = c->config_id; s->gen = c->gen;
+    s->rule_id = rule_id; s->flow_id = flow_id; s->pid = pid;
+    memcpy(s->app_ip, app_ip, 16);
+    s->a = own;
+    if (s->a.udp != INVALID_SOCKET) g_own_n++;
+    else { s->rnext = g_riders; g_riders = s; }
     UDP_SESSION **b = sess_bucket(port, v6);
     s->next = *b; *b = s;
     g_dirty = TRUE;
@@ -276,6 +388,7 @@ static UDP_SESSION *sess_new(UINT16 port, BOOL v6, const PROXY_CONFIG *c, DWORD 
 // The proxy's shared association, copied under the lock (the worker may be filling the slot).
 static BOOL shared_of(UINT32 cfg, UDP_ASSOC *out)
 {
+    if (g_application_mode) return FALSE;
     EnterCriticalSection(&g_up_cs);
     UDP_PROXY *p = up_find(cfg);
     BOOL ok = p && p->shared.udp != INVALID_SOCKET;
@@ -289,15 +402,33 @@ static void from_app(BOOL v6, UINT16 port, UINT8 *buf, int n)
 {
     int h = hdr_len(v6);
     if (n < h || buf[3] != (v6 ? SOCKS5_ATYP_IPV6 : SOCKS5_ATYP_IPV4)) return;
-    UINT32 cfg_id = 0, rule_id = 0; DWORD pid = 0; UINT8 app[16] = {0};
-    BOOL known = udp_flow_get(port, v6, (UINT32)(n - h), 0, &cfg_id, &pid, &rule_id, app);
+    UINT32 cfg_id = 0, rule_id = 0; DWORD pid = 0; UINT64 flow_id = 0; UINT8 app[16] = {0};
+    BOOL known = udp_flow_get(port, v6, 0, 0, &cfg_id, &pid, &rule_id, &flow_id, app);
     PROXY_CONFIG *c = known ? find_proxy_config(cfg_id) : NULL;
     UDP_SESSION *s = sess_find(port, v6);
-    // the flow now goes to another proxy/rule, or the port belongs to another program: start over
-    if (s && c && (c->config_id != s->cfg || pid != s->pid || rule_id != s->rule_id)) { sess_close(s); s = NULL; }
+
+    if (!known)
+    {
+        // Conntrack entry expired or was invalidated by a policy change: tear down any stale session.
+        if (s != NULL) sess_close(s);
+        return;
+    }
+
+    // Rotate session whenever proxy, generation, PID, rule, flow identity, or local IP changed.
+    if (s && (c == NULL || c->type != PROXY_TYPE_SOCKS5 || c->config_id != s->cfg || c->gen != s->gen ||
+              pid != s->pid || rule_id != s->rule_id || flow_id != s->flow_id ||
+              memcmp(app, s->app_ip, v6 ? 16 : 4) != 0))
+    {
+        log_message("[UDP] Session identity changed on port %u (pid %lu->%lu, rule %u->%u, flow %llu->%llu); closing old association",
+                    (unsigned)port, (unsigned long)s->pid, (unsigned long)pid,
+                    (unsigned)s->rule_id, (unsigned)rule_id,
+                    (unsigned long long)s->flow_id, (unsigned long long)flow_id);
+        sess_close(s);
+        s = NULL;
+    }
     if (s == NULL && c && c->type == PROXY_TYPE_SOCKS5)
     {
-        s = sess_new(port, v6, c, pid, rule_id, app);
+        s = sess_new(port, v6, c, pid, rule_id, flow_id, app);
         if (s == NULL) application_failed(rule_id);
     }
     if (s == NULL) return;
@@ -305,13 +436,20 @@ static void from_app(BOOL v6, UINT16 port, UINT8 *buf, int n)
     UDP_ASSOC sh, *a = &s->a;
     if (a->udp == INVALID_SOCKET)
     {
-        if (!shared_of(s->cfg, &sh)) { application_failed(s->rule_id); SetEvent(g_up_wake); return; }   // the proxy cannot be reached at all right now
+        if (!shared_of(s->cfg, &sh)) { application_failed(s->rule_id); SetEvent(g_up_wake); return; }   // standard mode: proxy unreachable
         a = &sh;
         memcpy(s->last, buf, h);
     }
     int sent = sendto(a->udp, (char *)buf, n, 0, (struct sockaddr *)&a->relay, sizeof(a->relay));
-    if (sent == n) application_bytes(s->rule_id, TRUE, (UINT32)(n - h));
-    else application_failed(s->rule_id);
+    if (sent == n)
+    {
+        udp_flow_acct(s->port, s->v6, s->flow_id, (UINT32)(n - h), 0);
+        application_bytes(s->rule_id, TRUE, (UINT32)(n - h));
+    }
+    else
+    {
+        application_failed(s->rule_id);
+    }
 }
 
 // A datagram from the proxy for this app socket: passed on with its header, which names the real sender.
@@ -320,7 +458,6 @@ static void to_app(UDP_SESSION *s, UINT8 *buf, int n)
     int h = hdr_len(s->v6);
     if (n < h || buf[2] != 0 || buf[3] != (s->v6 ? SOCKS5_ATYP_IPV6 : SOCKS5_ATYP_IPV4)) return;   // fragment, name, other family
     s->seen = GetTickCount64();
-    udp_flow_get(s->port, s->v6, 0, (UINT32)(n - h), NULL, NULL, NULL, NULL);
     int sent;
     if (s->v6)
     {
@@ -334,24 +471,25 @@ static void to_app(UDP_SESSION *s, UINT8 *buf, int n)
         t.sin_family = AF_INET; memcpy(&t.sin_addr, s->app_ip, 4); t.sin_port = htons(s->port);
         sent = sendto(udp_relay_socket, (char *)buf, n, 0, (struct sockaddr *)&t, sizeof(t));
     }
-    if (sent == n) application_bytes(s->rule_id, FALSE, (UINT32)(n - h));
+    if (sent == n)
+    {
+        udp_flow_acct(s->port, s->v6, s->flow_id, 0, (UINT32)(n - h));
+        application_bytes(s->rule_id, FALSE, (UINT32)(n - h));
+    }
 }
 
-// A reply on a shared association: it belongs to the socket that sent to that address last.
+// A reply on a shared association (standard mode only): belongs to the socket that sent to that address last.
 static void shared_to_app(UINT32 cfg, UINT8 *buf, int n)
 {
+    if (g_application_mode) return;   // application mode never uses shared associations
     if (n < 4 || (buf[3] != SOCKS5_ATYP_IPV4 && buf[3] != SOCKS5_ATYP_IPV6)) return;
     int h = hdr_len(buf[3] == SOCKS5_ATYP_IPV6);
     if (n < h) return;
     UDP_SESSION *best = NULL;
     for (UDP_SESSION *s = g_riders; s; s = s->rnext)
         if (s->cfg == cfg && s->last[3] == buf[3] &&
-            memcmp(s->last + 4, buf + 4, h - 4) == 0)
-        {
-            // A shared UDP association cannot identify the recipient of an ambiguous reply.
-            if (best && g_application_mode) return;
-            if (!best || s->seen > best->seen) best = s;
-        }
+            memcmp(s->last + 4, buf + 4, h - 4) == 0 && (!best || s->seen > best->seen))
+            best = s;
     if (best) to_app(best, buf, n);
 }
 
@@ -401,7 +539,7 @@ static void housekeep(void)
         if (!p->id) continue;
         PROXY_CONFIG *c = find_proxy_config(p->id);
         if (c && c->type == PROXY_TYPE_SOCKS5 && c->gen == p->gen && is_proxy_config_used_for_udp(p->id)) continue;
-        assoc_close(&p->shared); assoc_close(&p->spare);
+        up_close_all(p);
         p->id = 0;
         g_dirty = TRUE;
     }
@@ -411,7 +549,7 @@ static void housekeep(void)
         {
             nx = s->next;
             PROXY_CONFIG *c = find_proxy_config(s->cfg);
-            if (!c || c->gen != s->gen || now - s->seen > UDP_SESSION_IDLE_MS) sess_close(s);
+            if (!c || c->gen != s->gen || (now > s->seen && now - s->seen > g_udp_session_idle_ms)) sess_close(s);
         }
 }
 
@@ -449,7 +587,15 @@ DWORD WINAPI udp_relay_server(LPVOID arg)
 
     udp_sync_ensure();
     SetEvent(g_up_wake);
-    for (int i = 0; i < MAX_PROXY_CONFIGS; i++) { g_up[i].id = 0; g_up[i].shared.udp = g_up[i].shared.ctrl = g_up[i].spare.udp = g_up[i].spare.ctrl = INVALID_SOCKET; }
+    EnterCriticalSection(&g_up_cs);
+    for (int i = 0; i < MAX_PROXY_CONFIGS; i++)
+    {
+        g_up[i].id = 0;
+        g_up[i].shared.udp = g_up[i].shared.ctrl = g_up[i].polled = INVALID_SOCKET;
+        g_up[i].spare_n = 0;
+        for (int k = 0; k < UDP_SPARE_POOL; k++) g_up[i].spares[k].udp = g_up[i].spares[k].ctrl = INVALID_SOCKET;
+    }
+    LeaveCriticalSection(&g_up_cs);
     HANDLE worker = CreateThread(NULL, 0, assoc_worker, NULL, 0, NULL);
     log_message("UDP relay listening on port %d", g_local_udp_relay_port);
 
@@ -464,7 +610,7 @@ DWORD WINAPI udp_relay_server(LPVOID arg)
             if (c->type != PROXY_TYPE_SOCKS5 || !is_proxy_config_used_for_udp(c->config_id)) continue;
             EnterCriticalSection(&g_up_cs);
             UDP_PROXY *p = up_find(c->config_id);
-            ready = p && (p->shared.udp != INVALID_SOCKET || p->fails > 0);
+            ready = p && ((g_application_mode ? (p->spare_n > 0) : (p->shared.udp != INVALID_SOCKET)) || p->fails > 0);
             LeaveCriticalSection(&g_up_cs);
         }
         if (ready) break;
@@ -545,7 +691,7 @@ DWORD WINAPI udp_relay_server(LPVOID arg)
     for (int b = 0; b < UDP_SESS_BUCKETS; b++) while (g_sess[b]) sess_close(g_sess[b]);
     while (g_dead) { UDP_SESSION *d = g_dead; g_dead = d->next; free(d); }
     EnterCriticalSection(&g_up_cs);
-    for (int i = 0; i < MAX_PROXY_CONFIGS; i++) { assoc_close(&g_up[i].shared); assoc_close(&g_up[i].spare); g_up[i].id = 0; }
+    for (int i = 0; i < MAX_PROXY_CONFIGS; i++) { up_close_all(&g_up[i]); g_up[i].id = 0; }
     LeaveCriticalSection(&g_up_cs);
     closesocket(udp_relay_socket); udp_relay_socket = INVALID_SOCKET;
     if (udp_relay_socket6 != INVALID_SOCKET) { closesocket(udp_relay_socket6); udp_relay_socket6 = INVALID_SOCKET; }
