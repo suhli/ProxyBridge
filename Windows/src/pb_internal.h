@@ -202,7 +202,21 @@ extern volatile BOOL g_log_every_connection;   // TRUE: the Connections log is n
 extern volatile BOOL g_proxy_enabled;   // FALSE = paused: new connections are neither proxied nor blocked (existing ones carry on)
 extern SOCKET udp_relay_socket;
 extern SOCKET udp_relay_socket6;
+typedef enum {
+    PB_ENGINE_STOPPED     = 0,
+    PB_ENGINE_STARTING    = 1,
+    PB_ENGINE_RUNNING     = 2,
+    PB_ENGINE_STOPPING    = 3,
+    PB_ENGINE_STOP_FAILED = 4
+} PB_ENGINE_STATE;
+
 extern volatile BOOL running;
+extern volatile LONG g_engine_state;
+extern DWORD g_pb_stop_thread_wait_ms;
+extern DWORD g_pb_stop_handler_wait_ms;
+extern DWORD g_pb_stop_fw_wait_ms;
+extern DWORD g_pb_stop_relay_wait_ms;
+extern DWORD g_pb_stop_sockmap_wait_ms;
 extern DWORD g_current_process_id;
 extern BOOL g_traffic_logging_enabled;
 extern DNS_CACHE_ENTRY    *g_dns_cache[DNS_CACHE_BUCKETS];
@@ -254,6 +268,7 @@ void format_ip_address(UINT32 ip, char *buffer, size_t size);
 BOOL parse_token_list(const char *list, const char *delimiters, token_match_func match_func, const void *match_data);
 void configure_tcp_socket(SOCKET sock, int bufsize, DWORD timeout);
 int connect_with_timeout(SOCKET s, const struct sockaddr *addr, int addrlen, int timeout_ms);
+int connect_with_timeout_cancel(SOCKET s, const struct sockaddr *addr, int addrlen, int timeout_ms, volatile BOOL *keep_running);
 void configure_udp_socket(SOCKET sock, int bufsize, DWORD timeout);
 int send_all(SOCKET sock, const char *buf, int len);
 int recv_n(SOCKET s, char *buf, int n);
@@ -266,7 +281,8 @@ void *pidtbl_reserve(DWORD need);
 
 // pb_sockmap.c - owner PID of new outbound TCP connections from WinDivert's SOCKET layer
 BOOL  sockmap_start(void);
-void  sockmap_stop(void);
+void  sockmap_shutdown(void);
+BOOL  sockmap_stop(void);
 DWORD sockmap_lookup_tcp(UINT16 port);   // 0 = unknown, fall back to the table scan
 void  sockmap_note_scan(void);
 DWORD get_process_id_from_connection(UINT32 src_ip, UINT16 src_port);
@@ -394,6 +410,7 @@ void clear_logged_connections(void);
 
 // ---- pb_udp.c ----
 DWORD WINAPI udp_relay_server(LPVOID arg);
+void udp_relay_wake(void);
 // The SOCKS5 UDP header that rides inside a redirected datagram (ip4 or ip6 is NULL). FALSE: drop the packet.
 BOOL udp_hdr_insert(UINT8 *pkt, UINT *len, PWINDIVERT_IPHDR ip4, PWINDIVERT_IPV6HDR ip6, PWINDIVERT_UDPHDR udp);
 BOOL udp_hdr_strip(UINT8 *pkt, UINT *len, PWINDIVERT_IPHDR ip4, PWINDIVERT_IPV6HDR ip6, PWINDIVERT_UDPHDR udp);
@@ -405,7 +422,7 @@ DWORD WINAPI connection_handler(LPVOID arg);
 DWORD WINAPI one_way_relay(LPVOID arg);
 DWORD WINAPI transfer_handler(LPVOID arg);
 BOOL relay_pool_start(void);                       // IOCP relay pool (pb_relay.c)
-void relay_pool_stop(void);
+BOOL relay_pool_stop(void);
 // What the live connections view shows about a relayed TCP connection (copied into the relay record).
 typedef struct { DWORD pid; UINT32 proxy_id; UINT32 rule_id; UINT16 port; BOOL v6; UINT8 dest[16]; } FLOW_META;
 BOOL relay_start(SOCKET client, SOCKET proxy, const FLOW_META *meta);
@@ -414,6 +431,9 @@ extern volatile LONG g_active_relays;
 extern volatile LONG g_handler_threads;   // per-connection handshake threads still running (Stop waits for them)
 
 // ---- ProxyBridge.c ----
+PB_ENGINE_STATE pb_engine_get_state(void);
+void pb_lifecycle_test_set_running(HANDLE pkt0, HANDLE prx, HANDLE cln, HANDLE udp, HANDLE fw);
+BOOL pb_lifecycle_test_has_live_handles(void);
 DWORD WINAPI packet_processor(LPVOID arg);
 DWORD WINAPI cleanup_worker(LPVOID arg);
 BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpReserved);

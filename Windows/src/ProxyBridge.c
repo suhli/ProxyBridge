@@ -38,6 +38,13 @@ volatile BOOL g_proxy_enabled = TRUE;
 SOCKET udp_relay_socket = INVALID_SOCKET;
 SOCKET udp_relay_socket6 = INVALID_SOCKET;
 volatile BOOL running = FALSE;
+volatile LONG g_engine_state = PB_ENGINE_STOPPED;
+static SRWLOCK g_lifecycle_lock = SRWLOCK_INIT;
+DWORD g_pb_stop_thread_wait_ms  = 8000;
+DWORD g_pb_stop_handler_wait_ms = 35000;
+DWORD g_pb_stop_fw_wait_ms      = 20000;
+DWORD g_pb_stop_relay_wait_ms   = 3000;
+DWORD g_pb_stop_sockmap_wait_ms = 2000;
 DWORD g_current_process_id = 0;
 
 BOOL g_traffic_logging_enabled = TRUE;
@@ -1137,6 +1144,7 @@ DWORD WINAPI cleanup_worker(LPVOID arg)
 // peer address, so this does not open it up to other hosts). Needs elevation; best effort.
 static DWORD fw_run(const wchar_t *args, DWORD wait_ms)
 {
+    if (!running) return (DWORD)-1;
     wchar_t cmd[1400];
     _snwprintf_s(cmd, 1400, _TRUNCATE, L"netsh.exe advfirewall firewall %s", args);
     STARTUPINFOW si; ZeroMemory(&si, sizeof(si)); si.cb = sizeof(si);
@@ -1145,12 +1153,184 @@ static DWORD fw_run(const wchar_t *args, DWORD wait_ms)
     if (!CreateProcessW(NULL, cmd, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi))
         return (DWORD)-1;
     DWORD code = (DWORD)-1;
-    if (WaitForSingleObject(pi.hProcess, wait_ms) == WAIT_OBJECT_0) GetExitCodeProcess(pi.hProcess, &code);
+    ULONGLONG deadline = GetTickCount64() + wait_ms;
+    for (;;)
+    {
+        ULONGLONG now = GetTickCount64();
+        DWORD slice = 200;
+        if (now >= deadline) break;
+        if (deadline - now < slice) slice = (DWORD)(deadline - now);
+        DWORD wr = WaitForSingleObject(pi.hProcess, slice);
+        if (wr == WAIT_OBJECT_0) { GetExitCodeProcess(pi.hProcess, &code); break; }
+        if (!running) break;
+    }
     CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
     return code;
 }
 
 static HANDLE g_fw_thread = NULL;
+
+static const char *engine_state_name(PB_ENGINE_STATE st)
+{
+    switch (st)
+    {
+        case PB_ENGINE_STOPPED:     return "STOPPED";
+        case PB_ENGINE_STARTING:    return "STARTING";
+        case PB_ENGINE_RUNNING:     return "RUNNING";
+        case PB_ENGINE_STOPPING:    return "STOPPING";
+        case PB_ENGINE_STOP_FAILED: return "STOP_FAILED";
+        default:                    return "UNKNOWN";
+    }
+}
+
+static void engine_set_state(PB_ENGINE_STATE next)
+{
+    PB_ENGINE_STATE prev = (PB_ENGINE_STATE)InterlockedExchange(&g_engine_state, (LONG)next);
+    if (prev != next)
+        log_message("[LIFECYCLE] Engine state: %s -> %s", engine_state_name(prev), engine_state_name(next));
+}
+
+PB_ENGINE_STATE pb_engine_get_state(void)
+{
+    return (PB_ENGINE_STATE)InterlockedCompareExchange(&g_engine_state, 0, 0);
+}
+
+void pb_lifecycle_test_set_running(HANDLE pkt0, HANDLE prx, HANDLE cln, HANDLE udp, HANDLE fw)
+{
+    AcquireSRWLockExclusive(&g_lifecycle_lock);
+    packet_thread[0] = pkt0;
+    proxy_thread     = prx;
+    cleanup_thread   = cln;
+    udp_relay_thread = udp;
+    g_fw_thread      = fw;
+    running          = TRUE;
+    engine_set_state(PB_ENGINE_RUNNING);
+    ReleaseSRWLockExclusive(&g_lifecycle_lock);
+}
+
+BOOL pb_lifecycle_test_has_live_handles(void)
+{
+    AcquireSRWLockExclusive(&g_lifecycle_lock);
+    BOOL any = (proxy_thread != NULL || cleanup_thread != NULL || udp_relay_thread != NULL || g_fw_thread != NULL);
+    for (int i = 0; i < NUM_PACKET_THREADS; i++)
+        if (packet_thread[i] != NULL) any = TRUE;
+    ReleaseSRWLockExclusive(&g_lifecycle_lock);
+    return any;
+}
+
+static BOOL wait_and_clear_thread(HANDLE *h, DWORD wait_ms, const char *name)
+{
+    if (*h == NULL) return TRUE;
+    DWORD wr = WaitForSingleObject(*h, wait_ms);
+    if (wr == WAIT_OBJECT_0)
+    {
+        CloseHandle(*h);
+        *h = NULL;
+        return TRUE;
+    }
+    log_message("[LIFECYCLE] Stop: %s thread did not exit within %lu ms (wait=%lu, err=%lu); retaining handle",
+                name, (unsigned long)wait_ms, (unsigned long)wr, (unsigned long)GetLastError());
+    return FALSE;
+}
+
+// Caller MUST hold g_lifecycle_lock exclusively.
+// Idempotent and retryable: retains any timed-out worker handle and defers freeing shared resources
+// (WinDivert handle, conntrack table, PID cache) until EVERY worker has confirmed exit.
+static BOOL engine_stop_locked(BOOL from_start_rollback)
+{
+    engine_set_state(PB_ENGINE_STOPPING);
+    running = FALSE;
+
+    // 1. Signal all blocking I/O and waits to wake up immediately.
+    sockmap_shutdown();
+    udp_relay_wake();
+    if (windivert_handle != INVALID_HANDLE_VALUE)
+        WinDivertShutdown(windivert_handle, WINDIVERT_SHUTDOWN_BOTH);
+
+    BOOL all_stopped = TRUE;
+
+    // 2. Wait for WinDivert packet workers BEFORE closing windivert_handle.
+    for (int i = 0; i < NUM_PACKET_THREADS; i++)
+    {
+        if (!wait_and_clear_thread(&packet_thread[i], g_pb_stop_thread_wait_ms, "packet_processor"))
+            all_stopped = FALSE;
+    }
+
+    // Only close WinDivert handle once every packet thread has exited.
+    if (all_stopped && windivert_handle != INVALID_HANDLE_VALUE)
+    {
+        WinDivertClose(windivert_handle);
+        windivert_handle = INVALID_HANDLE_VALUE;
+    }
+
+    if (!sockmap_stop())
+        all_stopped = FALSE;
+
+    if (!wait_and_clear_thread(&proxy_thread, g_pb_stop_thread_wait_ms, "local_proxy_server"))
+        all_stopped = FALSE;
+
+    if (!wait_and_clear_thread(&cleanup_thread, g_pb_stop_thread_wait_ms, "cleanup_worker"))
+        all_stopped = FALSE;
+
+    if (!wait_and_clear_thread(&udp_relay_thread, g_pb_stop_thread_wait_ms, "udp_relay_server"))
+        all_stopped = FALSE;
+
+    // 3. Wait for mid-flight TCP handshake threads.
+    if (g_handler_threads > 0)
+    {
+        ULONGLONG h_deadline = GetTickCount64() + g_pb_stop_handler_wait_ms;
+        while (g_handler_threads > 0 && GetTickCount64() < h_deadline) Sleep(20);
+        if (g_handler_threads > 0)
+        {
+            log_message("[LIFECYCLE] Stop: %ld connection_handler thread(s) still running after %lu ms",
+                        (long)g_handler_threads, (unsigned long)g_pb_stop_handler_wait_ms);
+            all_stopped = FALSE;
+        }
+    }
+
+    if (!wait_and_clear_thread(&g_fw_thread, g_pb_stop_fw_wait_ms, "fw_ensure_thread"))
+        all_stopped = FALSE;
+
+    // 4. Stop IOCP relay pool (aborts active relays, waits for drain, joins workers).
+    if (!relay_pool_stop())
+        all_stopped = FALSE;
+
+    if (!all_stopped)
+    {
+        engine_set_state(PB_ENGINE_STOP_FAILED);
+        log_message("[LIFECYCLE] %s incomplete; deferring shared-resource cleanup until retry Stop() succeeds",
+                    from_start_rollback ? "Start rollback" : "Stop");
+        return FALSE;
+    }
+
+    // 5. All workers have exited: safe to tear down shared tables and caches.
+    AcquireSRWLockExclusive(&lock);
+    for (int i = 0; i < CONNECTION_HASH_SIZE; i++)
+    {
+        while (connection_hash_table[i] != NULL)
+        {
+            CONNECTION_INFO *to_free = connection_hash_table[i];
+            connection_hash_table[i] = connection_hash_table[i]->next;
+            free(to_free);
+        }
+    }
+    ReleaseSRWLockExclusive(&lock);
+
+    clear_logged_connections();
+    clear_pid_cache();
+
+    free(g_pidtbl_buf);
+    g_pidtbl_buf = NULL;
+    g_pidtbl_cap = 0;
+
+    memset((void*)port_decided_bitmap, 0, sizeof(port_decided_bitmap));
+    memset((void*)port_direct_bitmap,  0, sizeof(port_direct_bitmap));
+
+    engine_set_state(PB_ENGINE_STOPPED);
+    if (!from_start_rollback)
+        log_message("ProxyBridge stopped");
+    return TRUE;
+}
 
 static DWORD WINAPI fw_ensure_thread(LPVOID arg)
 {
@@ -1196,8 +1376,16 @@ PROXYBRIDGE_API BOOL ProxyBridge_Start(void)
     char filter[FILTER_BUFFER_SIZE];
     INT16 priority = 123;
 
-    if (running)
+    AcquireSRWLockExclusive(&g_lifecycle_lock);
+    PB_ENGINE_STATE st = pb_engine_get_state();
+    if (st != PB_ENGINE_STOPPED)
+    {
+        log_message("[LIFECYCLE] Start rejected while engine state is %s", engine_state_name(st));
+        ReleaseSRWLockExclusive(&g_lifecycle_lock);
         return FALSE;
+    }
+
+    engine_set_state(PB_ENGINE_STARTING);
 
     InitializeSRWLock(&lock);
     dns_cache_init();
@@ -1218,7 +1406,9 @@ PROXYBRIDGE_API BOOL ProxyBridge_Start(void)
     proxy_thread = CreateThread(NULL, 1, local_proxy_server, NULL, 0, NULL);
     if (proxy_thread == NULL)
     {
-        running = FALSE;
+        log_message("[LIFECYCLE] Start failed: CreateThread(local_proxy_server) err=%lu", GetLastError());
+        engine_stop_locked(TRUE);
+        ReleaseSRWLockExclusive(&g_lifecycle_lock);
         return FALSE;
     }
 
@@ -1226,10 +1416,9 @@ PROXYBRIDGE_API BOOL ProxyBridge_Start(void)
     cleanup_thread = CreateThread(NULL, 1, cleanup_worker, NULL, 0, NULL);
     if (cleanup_thread == NULL)
     {
-        running = FALSE;
-        WaitForSingleObject(proxy_thread, INFINITE);
-        CloseHandle(proxy_thread);
-        proxy_thread = NULL;
+        log_message("[LIFECYCLE] Start failed: CreateThread(cleanup_worker) err=%lu", GetLastError());
+        engine_stop_locked(TRUE);
+        ReleaseSRWLockExclusive(&g_lifecycle_lock);
         return FALSE;
     }
 
@@ -1238,13 +1427,9 @@ PROXYBRIDGE_API BOOL ProxyBridge_Start(void)
         udp_relay_thread = CreateThread(NULL, 1, udp_relay_server, NULL, 0, NULL);
         if (udp_relay_thread == NULL)
         {
-            running = FALSE;
-            WaitForSingleObject(cleanup_thread, INFINITE);
-            CloseHandle(cleanup_thread);
-            cleanup_thread = NULL;
-            WaitForSingleObject(proxy_thread, INFINITE);
-            CloseHandle(proxy_thread);
-            proxy_thread = NULL;
+            log_message("[LIFECYCLE] Start failed: CreateThread(udp_relay_server) err=%lu", GetLastError());
+            engine_stop_locked(TRUE);
+            ReleaseSRWLockExclusive(&g_lifecycle_lock);
             return FALSE;
         }
     }
@@ -1269,8 +1454,8 @@ PROXYBRIDGE_API BOOL ProxyBridge_Start(void)
         "(ipv6 and tcp and (outbound or loopback or (tcp.DstPort == %d or tcp.SrcPort == %d))) or "
         "(ipv6 and udp and (outbound or loopback or (udp.DstPort == %d or udp.SrcPort == %d)) and "
             "udp.SrcPort != 546 and udp.DstPort != 546 and udp.SrcPort != 547 and udp.DstPort != 547))",
-        g_local_relay_port, g_local_relay_port, LOCAL_UDP_RELAY_PORT, LOCAL_UDP_RELAY_PORT,
-        g_local_relay_port, g_local_relay_port, LOCAL_UDP_RELAY_PORT, LOCAL_UDP_RELAY_PORT);
+        g_local_relay_port, g_local_relay_port, g_local_udp_relay_port, g_local_udp_relay_port,
+        g_local_relay_port, g_local_relay_port, g_local_udp_relay_port, g_local_udp_relay_port);
 
     // Note: Added 'loopback' to filter to capture localhost (127.x.x.x) traffic
     // This enables proxying local connections for MITM scenarios
@@ -1299,10 +1484,8 @@ PROXYBRIDGE_API BOOL ProxyBridge_Start(void)
                 log_message("Failed to open WinDivert (%lu): Ensure ProxyBridge is installed correctly and running as Administrator.", wd_err);
                 break;
         }
-        running = FALSE;
-        WaitForSingleObject(proxy_thread, INFINITE);
-        CloseHandle(proxy_thread);
-        proxy_thread = NULL;
+        engine_stop_locked(TRUE);
+        ReleaseSRWLockExclusive(&g_lifecycle_lock);
         return FALSE;
     }
 
@@ -1311,17 +1494,8 @@ PROXYBRIDGE_API BOOL ProxyBridge_Start(void)
     sockmap_start();
 
     // WINDIVERT_PARAM_QUEUE_LENGTH: max packets in queue (range 32–16384).
-    // Under heavy upload the kernel enqueues bursts of outbound packets faster
-    // than the 4 packet threads can drain them; a full queue drops arriving
-    // packets → TCP sees loss → retransmit + congestion-window halving.
     WinDivertSetParam(windivert_handle, WINDIVERT_PARAM_QUEUE_LENGTH, 16384);
-    // WINDIVERT_PARAM_QUEUE_TIME: ms a packet waits before being dropped
-    // (range 100–16000, default 2000).  The old value of 8 ms was below the
-    // minimum (100 ms) and caused aggressive packet drops under any sustained
-    // upload load, directly producing the 40-60% upload throughput loss.
     WinDivertSetParam(windivert_handle, WINDIVERT_PARAM_QUEUE_TIME, 2000);
-    // WINDIVERT_PARAM_QUEUE_SIZE: max total bytes in queue (range 65535–33553920).
-    // Raise to the maximum so a burst of large packets never hits a byte cap.
     WinDivertSetParam(windivert_handle, WINDIVERT_PARAM_QUEUE_SIZE, 33553920);
 
     for (int i = 0; i < NUM_PACKET_THREADS; i++)
@@ -1329,26 +1503,15 @@ PROXYBRIDGE_API BOOL ProxyBridge_Start(void)
         packet_thread[i] = CreateThread(NULL, 0, packet_processor, NULL, 0, NULL);
         if (packet_thread[i] == NULL)
         {
-            running = FALSE;
-            for (int j = 0; j < i; j++)
-            {
-                if (packet_thread[j] != NULL)
-                {
-                    WaitForSingleObject(packet_thread[j], 5000);
-                    CloseHandle(packet_thread[j]);
-                    packet_thread[j] = NULL;
-                }
-            }
-            WinDivertClose(windivert_handle);
-            windivert_handle = INVALID_HANDLE_VALUE;
-            WaitForSingleObject(proxy_thread, INFINITE);
-            CloseHandle(proxy_thread);
-            proxy_thread = NULL;
+            log_message("[LIFECYCLE] Start failed: CreateThread(packet_processor[%d]) err=%lu", i, GetLastError());
+            engine_stop_locked(TRUE);
+            ReleaseSRWLockExclusive(&g_lifecycle_lock);
             return FALSE;
         }
     }
 
     update_has_active_rules();
+    engine_set_state(PB_ENGINE_RUNNING);
 
     log_message("ProxyBridge started");
     log_message("Local relay: localhost:%d", g_local_relay_port);
@@ -1374,138 +1537,72 @@ PROXYBRIDGE_API BOOL ProxyBridge_Start(void)
     if (rule_count == 0)
         log_message("No rules configured - all traffic will be direct");
 
+    ReleaseSRWLockExclusive(&g_lifecycle_lock);
     return TRUE;
 }
 
 PROXYBRIDGE_API BOOL ProxyBridge_Stop(void)
 {
-    if (!running)
+    AcquireSRWLockExclusive(&g_lifecycle_lock);
+    PB_ENGINE_STATE st = pb_engine_get_state();
+    if (st == PB_ENGINE_STOPPED)
+    {
+        ReleaseSRWLockExclusive(&g_lifecycle_lock);
         return FALSE;
-
-    running = FALSE;
-
-    sockmap_stop();
-
-    if (windivert_handle != INVALID_HANDLE_VALUE)
-    {
-        WinDivertShutdown(windivert_handle, WINDIVERT_SHUTDOWN_BOTH);
-        WinDivertClose(windivert_handle);
-        windivert_handle = INVALID_HANDLE_VALUE;
     }
-
-    // process alll packets before we stop, make sure packets are not dropped
-    for (int i = 0; i < NUM_PACKET_THREADS; i++)
-    {
-        if (packet_thread[i] != NULL)
-        {
-            WaitForSingleObject(packet_thread[i], 8000);  // generous: a thread outliving Stop would run code from an unloaded DLL
-            CloseHandle(packet_thread[i]);
-            packet_thread[i] = NULL;
-        }
-    }
-
-    if (proxy_thread != NULL)
-    {
-        WaitForSingleObject(proxy_thread, 8000);  // generous: a thread outliving Stop would run code from an unloaded DLL
-        CloseHandle(proxy_thread);
-        proxy_thread = NULL;
-    }
-
-    if (cleanup_thread != NULL)
-    {
-        WaitForSingleObject(cleanup_thread, 8000);  // generous: a thread outliving Stop would run code from an unloaded DLL
-        CloseHandle(cleanup_thread);
-        cleanup_thread = NULL;
-    }
-
-    if (udp_relay_thread != NULL)
-    {
-        WaitForSingleObject(udp_relay_thread, 8000);  // generous: a thread outliving Stop would run code from an unloaded DLL
-        CloseHandle(udp_relay_thread);
-        udp_relay_thread = NULL;
-    }
-
-    // Handshake threads (connect to the proxy + SOCKS/HTTP negotiation) can still be mid-flight.
-    for (int i = 0; i < 700 && g_handler_threads > 0; i++) Sleep(50);    // up to 35 s
-    if (g_handler_threads > 0) log_message("Stop: %ld connection thread(s) still running", (long)g_handler_threads);
-
-    if (g_fw_thread != NULL)
-    {
-        WaitForSingleObject(g_fw_thread, 20000);   // netsh calls are bounded (8 s + 15 s)
-        CloseHandle(g_fw_thread);
-        g_fw_thread = NULL;
-    }
-
-    // Close every live relay and stop the pool's worker threads (the accept loop has ended,
-    // so no new relays arrive). Must finish before the engine can be unloaded.
-    relay_pool_stop();
-
-    AcquireSRWLockExclusive(&lock);
-    for (int i = 0; i < CONNECTION_HASH_SIZE; i++)
-    {
-        while (connection_hash_table[i] != NULL)
-        {
-            CONNECTION_INFO *to_free = connection_hash_table[i];
-            connection_hash_table[i] = connection_hash_table[i]->next;
-            free(to_free);
-        }
-    }
-    ReleaseSRWLockExclusive(&lock);
-
-    // Clear logged connections list
-    clear_logged_connections();
-
-    clear_pid_cache();
-
-    // Release the reusable owner-PID table scratch buffer (packet thread has stopped).
-    free(g_pidtbl_buf);
-    g_pidtbl_buf = NULL;
-    g_pidtbl_cap = 0;
-
-    // Reset per-port decision cache so stale entries don't carry over
-    // if ProxyBridge is stopped and restarted with different rules.
-    memset((void*)port_decided_bitmap, 0, sizeof(port_decided_bitmap));
-    memset((void*)port_direct_bitmap,  0, sizeof(port_direct_bitmap));
-
-    log_message("ProxyBridge stopped");
-
-    return TRUE;
+    if (st == PB_ENGINE_STOP_FAILED)
+        log_message("[LIFECYCLE] Retrying Stop() after previous STOP_FAILED");
+    BOOL ok = engine_stop_locked(FALSE);
+    ReleaseSRWLockExclusive(&g_lifecycle_lock);
+    return ok;
 }
+
+static BOOL g_wsa_initialized = FALSE;
 
 BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpReserved)
 {
+    (void)hinstDLL;
     switch (fdwReason)
     {
         case DLL_PROCESS_ATTACH:
         {
-            // Store the PID of the process that loaded this DLL
             g_current_process_id = GetCurrentProcessId();
-            // Initialize Winsock here so that resolve_hostname() / getaddrinfo()
-            // work correctly when AddProxyConfig is called before any thread
             WSADATA wsa;
-            WSAStartup(MAKEWORD(2, 2), &wsa);
+            if (WSAStartup(MAKEWORD(2, 2), &wsa) == 0)
+                g_wsa_initialized = TRUE;
             break;
         }
         case DLL_PROCESS_DETACH:
-            WSACleanup();
-            if (running)
-                ProxyBridge_Stop();
-            AcquireSRWLockExclusive(&g_rules_lock);
-            while (rules_list != NULL)
+            // Do NOT wait on threads or call Winsock/WinDivert under the Windows Loader Lock!
+            // Process termination (lpReserved != NULL): OS reclaims all resources.
+            // Explicit FreeLibrary (lpReserved == NULL): caller MUST call ProxyBridge_Stop() until TRUE before unloading.
+            if (lpReserved == NULL)
             {
-                PROCESS_RULE *to_free = rules_list;
-                rules_list = rules_list->next;
-
-                if (to_free->target_hosts != NULL)
-                    free(to_free->target_hosts);
-                if (to_free->target_ports != NULL)
-                    free(to_free->target_ports);
-                if (to_free->target_domains != NULL)
-                    free(to_free->target_domains);
-
-                free(to_free);
+                if (pb_engine_get_state() == PB_ENGINE_STOPPED)
+                {
+                    AcquireSRWLockExclusive(&g_rules_lock);
+                    while (rules_list != NULL)
+                    {
+                        PROCESS_RULE *to_free = rules_list;
+                        rules_list = rules_list->next;
+                        free(to_free->target_hosts);
+                        free(to_free->target_ports);
+                        free(to_free->target_domains);
+                        free(to_free);
+                    }
+                    ReleaseSRWLockExclusive(&g_rules_lock);
+                    if (g_wsa_initialized)
+                    {
+                        WSACleanup();
+                        g_wsa_initialized = FALSE;
+                    }
+                }
+                else
+                {
+                    // Avoid deadlocking under Loader Lock or freeing memory still used by live workers.
+                    running = FALSE;
+                }
             }
-            ReleaseSRWLockExclusive(&g_rules_lock);
             break;
     }
     return TRUE;

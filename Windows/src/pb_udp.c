@@ -35,12 +35,31 @@ typedef struct UDP_SESSION {
 } UDP_SESSION;
 
 static UDP_PROXY g_up[MAX_PROXY_CONFIGS];
+static INIT_ONCE g_up_sync_once = INIT_ONCE_STATIC_INIT;
 static CRITICAL_SECTION g_up_cs;     // g_up hand-over between the worker (fills empty slots) and the relay (takes, closes)
-static HANDLE g_up_wake;
+static HANDLE g_up_wake = NULL;
 static UDP_SESSION *g_sess[UDP_SESS_BUCKETS], *g_dead, *g_riders;   // relay thread only
 static int g_own_n;                  // sessions with their own association
 static BOOL g_dirty;
 static volatile LONG g_own_ports[2048];
+
+static BOOL CALLBACK udp_sync_init_cb(PINIT_ONCE once, PVOID param, PVOID *ctx)
+{
+    (void)once; (void)param; (void)ctx;
+    InitializeCriticalSection(&g_up_cs);
+    g_up_wake = CreateEventW(NULL, FALSE, TRUE, NULL);
+    return TRUE;
+}
+
+static void udp_sync_ensure(void)
+{
+    InitOnceExecuteOnce(&g_up_sync_once, udp_sync_init_cb, NULL, NULL);
+}
+
+void udp_relay_wake(void)
+{
+    if (g_up_wake != NULL) SetEvent(g_up_wake);
+}
 
 // ---- the SOCKS5 UDP header inside a redirected packet (WinDivert thread) ----
 
@@ -105,7 +124,8 @@ static BOOL assoc_open(const PROXY_CONFIG *cfg, UDP_ASSOC *a)
     configure_tcp_socket(t, 262144, 3000);
     struct sockaddr_in pa = {0};
     pa.sin_family = AF_INET; pa.sin_addr.s_addr = ip; pa.sin_port = htons(cfg->port);
-    if (connect_with_timeout(t, (struct sockaddr *)&pa, sizeof(pa), 2000) == SOCKET_ERROR ||
+    if (connect_with_timeout_cancel(t, (struct sockaddr *)&pa, sizeof(pa), 2000, &running) == SOCKET_ERROR ||
+        !running ||
         socks5_udp_associate_with_config(t, &a->relay, cfg) != 0)
     {
         closesocket(t);
@@ -417,9 +437,11 @@ DWORD WINAPI udp_relay_server(LPVOID arg)
     if (udp_relay_socket == INVALID_SOCKET) { WSACleanup(); return 1; }
     udp_relay_socket6 = relay_socket(AF_INET6);
 
-    InitializeCriticalSection(&g_up_cs);
-    g_up_wake = CreateEventW(NULL, FALSE, TRUE, NULL);
-    for (int i = 0; i < MAX_PROXY_CONFIGS; i++) { g_up[i].id = 0; g_up[i].shared.udp = g_up[i].shared.ctrl = g_up[i].spare.udp = g_up[i].spare.ctrl = INVALID_SOCKET; }
+    udp_sync_ensure();
+    SetEvent(g_up_wake);
+    EnterCriticalSection(&g_up_cs);
+    for (int i = 0; i < MAX_PROXY_CONFIGS; i++) { g_up[i].id = 0; g_up[i].shared.udp = g_up[i].shared.ctrl = g_up[i].spare.udp = g_up[i].spare.ctrl = g_up[i].polled = INVALID_SOCKET; }
+    LeaveCriticalSection(&g_up_cs);
     HANDLE worker = CreateThread(NULL, 0, assoc_worker, NULL, 0, NULL);
     log_message("UDP relay listening on port %d", g_local_udp_relay_port);
 
@@ -500,13 +522,21 @@ DWORD WINAPI udp_relay_server(LPVOID arg)
         }
     }
 
-    SetEvent(g_up_wake);
-    if (worker) { WaitForSingleObject(worker, 8000); CloseHandle(worker); }   // its calls are bounded (~5 s)
+    udp_relay_wake();
+    if (worker)
+    {
+        while (WaitForSingleObject(worker, 2000) != WAIT_OBJECT_0)
+        {
+            log_message("[LIFECYCLE] UDP relay waiting for assoc_worker exit");
+            udp_relay_wake();
+        }
+        CloseHandle(worker);
+    }
     for (int b = 0; b < UDP_SESS_BUCKETS; b++) while (g_sess[b]) sess_close(g_sess[b]);
     while (g_dead) { UDP_SESSION *d = g_dead; g_dead = d->next; free(d); }
+    EnterCriticalSection(&g_up_cs);
     for (int i = 0; i < MAX_PROXY_CONFIGS; i++) { assoc_close(&g_up[i].shared); assoc_close(&g_up[i].spare); g_up[i].id = 0; }
-    DeleteCriticalSection(&g_up_cs);
-    CloseHandle(g_up_wake);
+    LeaveCriticalSection(&g_up_cs);
     closesocket(udp_relay_socket); udp_relay_socket = INVALID_SOCKET;
     if (udp_relay_socket6 != INVALID_SOCKET) { closesocket(udp_relay_socket6); udp_relay_socket6 = INVALID_SOCKET; }
     WSACleanup();

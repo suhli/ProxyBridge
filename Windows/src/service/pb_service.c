@@ -106,6 +106,8 @@ static DWORD WINAPI TestThread(LPVOID arg)
     return 0;
 }
 
+static volatile LONG g_client_started = 0;
+
 // request dispatch. Returns FALSE if the request was malformed.
 static BOOL Dispatch(const BYTE *req, DWORD reqLen, PbW *resp)
 {
@@ -209,8 +211,14 @@ static BOOL Dispatch(const BYTE *req, DWORD reqLen, PbW *resp)
         }
         return resp->ok;
     }
-    case PBOP_START: ret = g_api.Start(); break;
-    case PBOP_STOP:  ret = g_api.Stop();  break;
+    case PBOP_START:
+        ret = g_api.Start();
+        if (ret) InterlockedExchange(&g_client_started, 1);
+        break;
+    case PBOP_STOP:
+        ret = g_api.Stop();
+        if (ret) InterlockedExchange(&g_client_started, 0);
+        break;
     default: return FALSE;
     }
     PbW_U32(resp, ret);
@@ -303,12 +311,40 @@ static void ServeClient(void)
         if (!WriteFile(g_ctl, rsp, w.len, &wr, NULL)) break;
     }
 
-    // client gone: stop capture and unload the engine (DllMain detach frees rules/configs)
+    // client gone: stop capture and unload the engine only after Stop confirms all workers exited.
+    // Never FreeLibrary while worker threads may still be executing code inside ProxyBridgeCore.dll.
     InterlockedExchange(&g_evt_live, 0);
-    if (g_api.Stop) g_api.Stop();
+    BOOL safe_to_unload = TRUE;
+    if (g_api.Stop)
+    {
+        if (InterlockedCompareExchange(&g_client_started, 0, 0) != 0)
+        {
+            BOOL stopped = FALSE;
+            for (int attempt = 0; attempt < 4 && !stopped; attempt++)
+            {
+                if (attempt > 0) Sleep(250);
+                if (g_api.Stop()) stopped = TRUE;
+            }
+            if (stopped)
+                InterlockedExchange(&g_client_started, 0);
+            else
+                safe_to_unload = FALSE;
+        }
+        else
+        {
+            g_api.Stop();
+        }
+    }
     if (g_api.SetLogCallback) g_api.SetLogCallback(NULL);
     if (g_api.SetConnectionCallback) g_api.SetConnectionCallback(NULL);
-    PB_UnloadDirect(&g_api);
+    if (safe_to_unload)
+    {
+        PB_UnloadDirect(&g_api);
+    }
+    else
+    {
+        ZeroMemory(&g_api, sizeof(g_api));
+    }
 }
 
 static DWORD WINAPI WorkerMain(LPVOID arg)
