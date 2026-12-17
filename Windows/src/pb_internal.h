@@ -111,6 +111,9 @@ typedef struct CONNECTION_INFO {
     UINT8  fin_flags;                  // TCP: 1 = app sent FIN, 2 = relay sent FIN (entry dropped when both seen)
     DWORD  pid;                        // owning process (shown in the live connections view)
     UINT32 rule_id;                    // rule that matched (live connections view)
+    LONG   policy_gen;                 // rule/proxy policy generation when flow was tracked
+    UINT64 endpoint_id;                // WinDivert SOCKET layer EndpointId (0 if pre-existing / unavailable)
+    LONG   sock_gen;                   // per-(port, family) UDP socket lifecycle generation
     UINT64 flow_id;                    // monotonic flow identity (bumped on port reuse / overwrite)
     volatile LONG64 up_bytes;          // UDP: payload bytes app -> proxy
     volatile LONG64 down_bytes;        // UDP: payload bytes proxy -> app
@@ -163,6 +166,7 @@ typedef struct PID_CACHE_ENTRY {
     DWORD pid;
     ULONGLONG timestamp;     // GetTickCount64() - a 32-bit field breaks the TTL math after ~49.7 days of uptime
     BOOL is_udp;
+    LONG sock_gen;           // UDP: socket lifecycle generation when cached
     struct PID_CACHE_ENTRY *next;
 } PID_CACHE_ENTRY;
 
@@ -202,6 +206,7 @@ extern HANDLE cleanup_thread;
 extern PID_CACHE_ENTRY *pid_cache[PID_CACHE_SIZE];
 extern volatile BOOL g_has_active_rules;
 extern volatile BOOL g_has_domain_rules;
+extern volatile LONG g_policy_gen;
 extern volatile BOOL g_log_every_connection;   // TRUE: the Connections log is not de-duplicated (every new TCP connection, every new UDP flow)
 extern volatile BOOL g_proxy_enabled;   // FALSE = paused: new connections are neither proxied nor blocked (existing ones carry on)
 extern SOCKET udp_relay_socket;
@@ -283,12 +288,20 @@ void base64_encode(const char* input, char* output, size_t output_size);
 // ---- pb_process.c ----
 void *pidtbl_reserve(DWORD need);
 
-// pb_sockmap.c - owner PID of new outbound TCP connections from WinDivert's SOCKET layer
+// pb_sockmap.c - owner PID and UDP socket lifecycle tracking from WinDivert's SOCKET layer
 BOOL  sockmap_start(void);
 void  sockmap_shutdown(void);
 BOOL  sockmap_stop(void);
 DWORD sockmap_lookup_tcp(UINT16 port);   // 0 = unknown, fall back to the table scan
 void  sockmap_note_scan(void);
+BOOL  sockmap_udp_active(void);
+void  sockmap_udp_set_test_mode(BOOL enabled);
+LONG  sockmap_udp_port_gen(UINT16 port, BOOL is_ipv6);
+void  sockmap_udp_reset(void);
+void  sockmap_process_udp_event(UINT8 event, UINT64 endpoint_id, DWORD pid, BOOL is_ipv6, const UINT8 local_ip[16], UINT16 local_port);
+BOOL  sockmap_udp_lookup(UINT16 port, BOOL is_ipv6, const UINT8 local_ip[16], DWORD *out_pid, UINT64 *out_endpoint_id, LONG *out_sock_gen);
+BOOL  sockmap_udp_is_valid(UINT16 port, BOOL is_ipv6, const UINT8 local_ip[16], DWORD pid, UINT64 endpoint_id, LONG sock_gen);
+extern volatile LONG g_udp_inval_seq;
 DWORD get_process_id_from_connection(UINT32 src_ip, UINT16 src_port);
 DWORD get_process_id_from_udp_connection(UINT32 src_ip, UINT16 src_port);
 DWORD get_process_id_from_connection_v6(const UINT8 src_ip6[16], UINT16 src_port);
@@ -299,6 +312,7 @@ DWORD get_cached_pid(UINT32 src_ip, UINT16 src_port, BOOL is_udp);
 void cache_pid(UINT32 src_ip, UINT16 src_port, DWORD pid, BOOL is_udp);
 void clear_pid_cache(void);
 void remove_cached_pid(UINT32 src_ip, UINT16 src_port, BOOL is_udp);
+void remove_cached_pid_port(UINT16 src_port, BOOL is_udp);
 void cleanup_stale_pid_cache(void);
 
 // ---- pb_rules.c ----
@@ -365,26 +379,23 @@ int http_connect(SOCKET s, UINT32 dest_ip, UINT16 dest_port, const PROXY_CONFIG 
 void add_connection(UINT16 src_port, BOOL is_udp, UINT32 src_ip, UINT32 dest_ip, UINT16 dest_port, UINT32 proxy_config_id, DWORD pid, UINT32 rule_id);
 void add_connection_v6(UINT16 src_port, BOOL is_udp, const UINT8 src_ip6[16], const UINT8 dest_ip6[16], UINT16 dest_port, UINT32 proxy_config_id, DWORD pid, UINT32 rule_id);
 BOOL get_connection_full_v6(UINT16 src_port, BOOL is_udp, UINT8 dest_ip6[16], UINT16 *dest_port, UINT32 *proxy_config_id);
-// The UDP relay's view of a proxied UDP flow (by local port and family): its proxy, owner and the app's own address
+// The UDP relay's view of a proxied UDP flow (by local port and family): its proxy, owner, socket identity, and app address
 // (any out pointer may be NULL). Adds the payload bytes sent / received and keeps the flow alive, in one lookup.
-BOOL udp_flow_get(UINT16 port, BOOL is_ipv6, UINT32 up, UINT32 down, UINT32 *proxy_config_id, DWORD *pid, UINT64 *flow_id, UINT8 app_ip[16]);
+BOOL udp_flow_get(UINT16 port, BOOL is_ipv6, UINT32 up, UINT32 down, UINT32 *proxy_config_id, DWORD *pid, UINT64 *flow_id, UINT64 *endpoint_id, LONG *sock_gen, UINT8 app_ip[16]);
 BOOL udp_flow_acct(UINT16 port, BOOL is_ipv6, UINT64 flow_id, UINT32 up, UINT32 down);
-// UDP flow validation for the app->relay redirect. A UDP "connection" is keyed by source port
-// only, so it must be re-checked on every datagram: (a) if the destination changed (a socket
-// that moves to another server, e.g. a voice call migrating) the entry is retargeted, and
-// (b) if the flow has been idle longer than UDP_REEVAL_IDLE_MS the source port may belong to a
-// different socket now, so the entry is dropped and the caller re-evaluates the rules.
-// Returns TRUE if a valid entry exists (and was refreshed), FALSE if not tracked / evicted.
+BOOL udp_flow_is_alive(UINT16 port, BOOL is_ipv6, UINT64 flow_id, DWORD pid, UINT64 endpoint_id, const UINT8 app_ip[16]);
+void udp_conntrack_invalidate_socket(UINT16 src_port, BOOL is_ipv6, const UINT8 local_ip[16], BOOL is_wildcard, UINT64 endpoint_id, BOOL is_close);
+// UDP flow validation for the app->relay redirect. Returns TRUE only when the tracked flow matches
+// the same local IP, destination, policy generation, and live socket identity (not idle-expired).
+// On destination change (retarget), returns FALSE so rules/domains/overrides are re-evaluated.
 #define UDP_REEVAL_IDLE_MS 20000
-BOOL udp_flow_validate(UINT16 src_port, BOOL is_ipv6, UINT32 dest_ip, const UINT8 dest_ip6[16], UINT16 dest_port);
+BOOL udp_flow_validate(UINT16 src_port, BOOL is_ipv6, UINT32 src_ip, const UINT8 src_ip6[16], UINT32 dest_ip, const UINT8 dest_ip6[16], UINT16 dest_port);
 
-// Short-lived cache of DIRECT decisions for UDP, keyed by (src port, destination). UDP has no
-// SYN to decide once per connection, so every datagram of a direct flow used to repeat the
-// full process/rule lookup (OpenProcess per packet) on the single capture thread.
+// Short-lived cache of DIRECT decisions for UDP, keyed by (src ip, src port, destination, policy_gen, socket identity).
 // Capture-thread only (NUM_PACKET_THREADS == 1), so no locking.
 #define UDP_DIRECT_TTL_MS 5000
-BOOL udp_direct_cached(BOOL is_ipv6, const void *dst, UINT16 src_port, UINT16 dst_port);
-void udp_direct_remember(BOOL is_ipv6, const void *dst, UINT16 src_port, UINT16 dst_port);
+BOOL udp_direct_cached(BOOL is_ipv6, const void *src, const void *dst, UINT16 src_port, UINT16 dst_port);
+void udp_direct_remember(BOOL is_ipv6, const void *src, const void *dst, UINT16 src_port, UINT16 dst_port);
 void udp_direct_reset(void);
 
 // TCP close handling. A FIN must NOT delete the entry on the spot: a client that sends and closes
@@ -437,6 +448,7 @@ extern volatile LONG g_active_relays;
 extern volatile LONG g_handler_threads;   // per-connection handshake threads still running (Stop waits for them)
 
 // ---- ProxyBridge.c ----
+void bump_policy_gen(void);
 PB_ENGINE_STATE pb_engine_get_state(void);
 void pb_lifecycle_test_set_running(HANDLE pkt0, HANDLE prx, HANDLE cln, HANDLE udp, HANDLE fw);
 BOOL pb_lifecycle_test_has_live_handles(void);

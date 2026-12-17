@@ -182,6 +182,7 @@ PROXYBRIDGE_API UINT32 ProxyBridge_AddProxyConfig(ProxyType type, const char* pr
     {
         chain_apply(cfg, hop_ids, hop_n);
         g_proxy_config_count++;
+        bump_policy_gen();
         log_message("Added proxy chain ID %u: %d proxies", cfg->config_id, hop_n);
         return cfg->config_id;
     }
@@ -194,6 +195,7 @@ PROXYBRIDGE_API UINT32 ProxyBridge_AddProxyConfig(ProxyType type, const char* pr
     if (password != NULL) strncpy_s(cfg->password, sizeof(cfg->password), password, _TRUNCATE);
 
     g_proxy_config_count++;
+    bump_policy_gen();
     log_message("Added proxy config ID %u: %s:%u (type %d)", cfg->config_id, cfg->host, cfg->port, cfg->type);
     return cfg->config_id;
 }
@@ -224,6 +226,7 @@ PROXYBRIDGE_API BOOL ProxyBridge_EditProxyConfig(UINT32 config_id, ProxyType typ
             {
                 for (int k = 0; k < hop_n; k++) if (hop_ids[k] == config_id) return FALSE;   // never a hop of itself
                 chain_apply(cfg, hop_ids, hop_n);
+                bump_policy_gen();
                 log_message("Edited proxy chain ID %u: %d proxies", config_id, hop_n);
                 return TRUE;
             }
@@ -238,6 +241,7 @@ PROXYBRIDGE_API BOOL ProxyBridge_EditProxyConfig(UINT32 config_id, ProxyType typ
             if (username != NULL) strncpy_s(cfg->username, sizeof(cfg->username), username, _TRUNCATE);
             if (password != NULL) strncpy_s(cfg->password, sizeof(cfg->password), password, _TRUNCATE);
 
+            bump_policy_gen();
             log_message("Edited proxy config ID %u: %s:%u (type %d)", config_id, cfg->host, cfg->port, cfg->type);
             return TRUE;
         }
@@ -258,6 +262,7 @@ PROXYBRIDGE_API BOOL ProxyBridge_DeleteProxyConfig(UINT32 config_id)
                 memmove(&g_proxy_configs[i], &g_proxy_configs[i + 1], remaining * sizeof(PROXY_CONFIG));
 
             g_proxy_config_count--;
+            bump_policy_gen();
             log_message("Deleted proxy config ID %u", config_id);
             return TRUE;
         }

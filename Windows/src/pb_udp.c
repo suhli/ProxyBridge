@@ -29,6 +29,8 @@ typedef struct UDP_SESSION {
     UINT16 port; BOOL v6;            // the app socket
     UINT8 app_ip[16];
     UINT64 flow_id;                  // conntrack flow identity (rotates on port reuse / socket reopen)
+    UINT64 endpoint_id;              // WinDivert SOCKET layer EndpointId (0 if pre-existing / unavailable)
+    LONG   sock_gen;                 // per-(port, family) UDP socket lifecycle generation
     UINT32 cfg, gen; DWORD pid;
     UDP_ASSOC a;                     // own association; a.udp == INVALID_SOCKET: rides the shared one
     UINT8 last[22];                  // shared only: header of the last datagram sent, to match the replies
@@ -252,11 +254,12 @@ static void sess_close(UDP_SESSION *s)
     g_dirty = TRUE;
 }
 
-static UDP_SESSION *sess_new(UINT16 port, BOOL v6, const PROXY_CONFIG *c, DWORD pid, UINT64 flow_id, const UINT8 app_ip[16])
+static UDP_SESSION *sess_new(UINT16 port, BOOL v6, const PROXY_CONFIG *c, DWORD pid, UINT64 flow_id, UINT64 endpoint_id, LONG sock_gen, const UINT8 app_ip[16])
 {
     UDP_SESSION *s = (UDP_SESSION *)calloc(1, sizeof(*s));
     if (s == NULL) return NULL;
     s->port = port; s->v6 = v6; s->cfg = c->config_id; s->gen = c->gen; s->pid = pid; s->flow_id = flow_id;
+    s->endpoint_id = endpoint_id; s->sock_gen = sock_gen;
     memcpy(s->app_ip, app_ip, 16);
     s->a.ctrl = s->a.udp = INVALID_SOCKET;
     if (g_own_n < UDP_MAX_SESSIONS)
@@ -294,35 +297,38 @@ static BOOL shared_of(UINT32 cfg, UDP_ASSOC *out)
 }
 
 static ULONGLONG g_udp_ambig_log_tick = 0;
+static ULONGLONG g_udp_stale_log_tick = 0;
 
 // A datagram from an app socket, already carrying the SOCKS5 header of its real destination.
 static void from_app(BOOL v6, UINT16 port, UINT8 *buf, int n)
 {
     int h = hdr_len(v6);
     if (n < h || buf[3] != (v6 ? SOCKS5_ATYP_IPV6 : SOCKS5_ATYP_IPV4)) return;
-    UINT32 cfg_id = 0; DWORD pid = 0; UINT64 flow_id = 0; UINT8 app[16] = {0};
-    BOOL known = udp_flow_get(port, v6, 0, 0, &cfg_id, &pid, &flow_id, app);
+    UINT32 cfg_id = 0; DWORD pid = 0; UINT64 flow_id = 0; UINT64 endpoint_id = 0; LONG sock_gen = 0; UINT8 app[16] = {0};
+    BOOL known = udp_flow_get(port, v6, 0, 0, &cfg_id, &pid, &flow_id, &endpoint_id, &sock_gen, app);
     PROXY_CONFIG *c = known ? find_proxy_config(cfg_id) : NULL;
     UDP_SESSION *s = sess_find(port, v6);
 
-    if (!known)
+    if (!known || !sockmap_udp_is_valid(port, v6, app, pid, endpoint_id, sock_gen))
     {
-        // Conntrack entry expired or was removed: close any stale session rather than forwarding under stale identity.
+        // Conntrack entry expired or socket was closed/reused: close any stale session rather than forwarding under stale identity.
         if (s != NULL) sess_close(s);
         return;
     }
 
-    // Rotate session whenever proxy, proxy generation, PID, flow identity, or local IP changed.
+    // Rotate session whenever proxy, proxy generation, PID, flow/socket identity, or local IP changed.
     if (s && (c == NULL || c->type != PROXY_TYPE_SOCKS5 || c->config_id != s->cfg || c->gen != s->gen ||
-              pid != s->pid || flow_id != s->flow_id || memcmp(app, s->app_ip, v6 ? 16 : 4) != 0))
+              pid != s->pid || flow_id != s->flow_id || endpoint_id != s->endpoint_id || sock_gen != s->sock_gen ||
+              memcmp(app, s->app_ip, v6 ? 16 : 4) != 0))
     {
-        log_message("[UDP] Session identity changed on port %u (pid %lu->%lu, flow %llu->%llu); closing old association",
+        log_message("[UDP] Session identity changed on port %u (pid %lu->%lu, flow %llu->%llu, ep %llu->%llu); closing old association",
                     (unsigned)port, (unsigned long)s->pid, (unsigned long)pid,
-                    (unsigned long long)s->flow_id, (unsigned long long)flow_id);
+                    (unsigned long long)s->flow_id, (unsigned long long)flow_id,
+                    (unsigned long long)s->endpoint_id, (unsigned long long)endpoint_id);
         sess_close(s);
         s = NULL;
     }
-    if (s == NULL && c && c->type == PROXY_TYPE_SOCKS5) s = sess_new(port, v6, c, pid, flow_id, app);
+    if (s == NULL && c && c->type == PROXY_TYPE_SOCKS5) s = sess_new(port, v6, c, pid, flow_id, endpoint_id, sock_gen, app);
     if (s == NULL) return;
     s->seen = GetTickCount64();
     UDP_ASSOC sh, *a = &s->a;
@@ -340,11 +346,25 @@ static void from_app(BOOL v6, UINT16 port, UINT8 *buf, int n)
     }
 }
 
-// A datagram from the proxy for this app socket: passed on with its header, which names the real sender.
+// A datagram from the proxy for this app socket: re-validate socket identity before delivering,
+// so a late reply from a closed/reused socket NEVER reaches a new socket on the same local port.
 static void to_app(UDP_SESSION *s, UINT8 *buf, int n)
 {
     int h = hdr_len(s->v6);
     if (n < h || buf[2] != 0 || buf[3] != (s->v6 ? SOCKS5_ATYP_IPV6 : SOCKS5_ATYP_IPV4)) return;   // fragment, name, other family
+    if (!udp_flow_is_alive(s->port, s->v6, s->flow_id, s->pid, s->endpoint_id, s->app_ip) ||
+        !sockmap_udp_is_valid(s->port, s->v6, s->app_ip, s->pid, s->endpoint_id, s->sock_gen))
+    {
+        ULONGLONG now = GetTickCount64();
+        if (g_udp_stale_log_tick == 0 || now - g_udp_stale_log_tick >= 5000)
+        {
+            g_udp_stale_log_tick = now;
+            log_message("[UDP] Dropping late reply for closed/reused socket on port %u (pid=%lu)",
+                        (unsigned)s->port, (unsigned long)s->pid);
+        }
+        sess_close(s);
+        return;
+    }
     s->seen = GetTickCount64();
     int sent;
     if (s->v6)
@@ -369,6 +389,10 @@ static void to_app(UDP_SESSION *s, UINT8 *buf, int n)
 // A reply on a shared association: belongs to the socket that sent to that address last.
 // If two active riders from DIFFERENT processes both match the same remote endpoint, drop the
 // ambiguous reply rather than misdelivering or misattributing cross-process traffic.
+// Note (protocol limitation): standard SOCKS5 UDP carries no per-socket token; if rider A closes
+// while rider B still talks to the exact same remote endpoint on the shared association, a late
+// reply for A cannot be distinguished from B's replies. Dedicated associations (the default for up
+// to UDP_MAX_SESSIONS sockets) do not share a relay port and are immune to this.
 static void shared_to_app(UINT32 cfg, UINT8 *buf, int n)
 {
     if (n < 4 || (buf[3] != SOCKS5_ATYP_IPV4 && buf[3] != SOCKS5_ATYP_IPV6)) return;
@@ -376,8 +400,15 @@ static void shared_to_app(UINT32 cfg, UINT8 *buf, int n)
     if (n < h) return;
     UDP_SESSION *best = NULL;
     BOOL cross_pid_ambiguous = FALSE;
-    for (UDP_SESSION *s = g_riders; s; s = s->rnext)
+    for (UDP_SESSION *s = g_riders, *nx; s; s = nx)
     {
+        nx = s->rnext;
+        if (!udp_flow_is_alive(s->port, s->v6, s->flow_id, s->pid, s->endpoint_id, s->app_ip) ||
+            !sockmap_udp_is_valid(s->port, s->v6, s->app_ip, s->pid, s->endpoint_id, s->sock_gen))
+        {
+            sess_close(s);
+            continue;
+        }
         if (s->cfg == cfg && s->last[3] == buf[3] &&
             memcmp(s->last + 4, buf + 4, h - 4) == 0)
         {
@@ -435,7 +466,19 @@ static int poll_build(void)
     return n;
 }
 
-// Once a second: drop the associations of proxies that were deleted, edited or are no longer used for UDP, and idle sessions.
+static void sweep_invalidated_sessions(void)
+{
+    for (int b = 0; b < UDP_SESS_BUCKETS; b++)
+        for (UDP_SESSION *s = g_sess[b], *nx; s; s = nx)
+        {
+            nx = s->next;
+            if (!udp_flow_is_alive(s->port, s->v6, s->flow_id, s->pid, s->endpoint_id, s->app_ip) ||
+                !sockmap_udp_is_valid(s->port, s->v6, s->app_ip, s->pid, s->endpoint_id, s->sock_gen))
+                sess_close(s);
+        }
+}
+
+// Once a second: drop the associations of proxies that were deleted, edited or are no longer used for UDP, and idle/closed sessions.
 static void housekeep(void)
 {
     ULONGLONG now = GetTickCount64();
@@ -456,7 +499,10 @@ static void housekeep(void)
         {
             nx = s->next;
             PROXY_CONFIG *c = find_proxy_config(s->cfg);
-            if (!c || c->gen != s->gen || (now > s->seen && now - s->seen > g_udp_session_idle_ms)) sess_close(s);
+            if (!c || c->gen != s->gen || (now > s->seen && now - s->seen > g_udp_session_idle_ms) ||
+                !udp_flow_is_alive(s->port, s->v6, s->flow_id, s->pid, s->endpoint_id, s->app_ip) ||
+                !sockmap_udp_is_valid(s->port, s->v6, s->app_ip, s->pid, s->endpoint_id, s->sock_gen))
+                sess_close(s);
         }
 }
 
@@ -520,11 +566,18 @@ DWORD WINAPI udp_relay_server(LPVOID arg)
 
     int n = 0;
     ULONGLONG next_hk = 0;
+    LONG last_inval = InterlockedCompareExchange(&g_udp_inval_seq, 0, 0);
     g_dirty = TRUE;
     while (running)
     {
+        LONG cur_inval = InterlockedCompareExchange(&g_udp_inval_seq, 0, 0);
+        if (cur_inval != last_inval)
+        {
+            last_inval = cur_inval;
+            sweep_invalidated_sessions();
+        }
         if (g_dirty) n = poll_build();
-        int r = WSAPoll(g_pfd, (ULONG)n, 1000);
+        int r = WSAPoll(g_pfd, (ULONG)n, 250);
         if (GetTickCount64() >= next_hk) { housekeep(); next_hk = GetTickCount64() + 1000; }
         for (int i = 0; r > 0 && i < n; i++)
         {

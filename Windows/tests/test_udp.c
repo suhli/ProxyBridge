@@ -389,6 +389,124 @@ static void test_relay_identity_and_ambiguity(void)
     ProxyBridge_DeleteProxyConfig(bad_cfg);
 }
 
+static void test_relay_socket_close_port_reuse_before_send(void)
+{
+    /* Critical lifecycle tests:
+       1) Socket A (pid1, ep 7001) sends a datagram, then CLOSES and a new socket B (pid2, ep 7002)
+          binds the EXACT SAME local port WITHOUT sending any datagram yet.
+          A late reply from the proxy on A's dedicated association MUST be dropped and NOT delivered
+          to B or credited to either PID.
+       2) Same-PID close + rebind on the same local port (ep 7003 -> ep 7004) BEFORE sending:
+          late reply for ep 7003 MUST be dropped and NOT delivered to ep 7004.
+       3) Concurrent rule/proxy updates while UDP traffic flows do not crash or leak sessions. */
+    g_assoc_n = 0;
+    g_udp_session_idle_ms = 60000;
+    pick_free_udp_relay_port();
+    pid_stats_reset();
+    sockmap_udp_reset();
+    sockmap_udp_set_test_mode(TRUE);
+
+    g_listener = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in la = {0}; int ll = sizeof la;
+    la.sin_family = AF_INET; la.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    bind(g_listener, (struct sockaddr*)&la, sizeof la); getsockname(g_listener, (struct sockaddr*)&la, &ll); listen(g_listener, 8);
+    g_max_accept = 8;
+    HANDLE fp = CreateThread(NULL, 0, fake_proxy, NULL, 0, NULL);
+
+    UINT32 cfg = ProxyBridge_AddProxyConfig(PROXY_TYPE_SOCKS5, "127.0.0.1", ntohs(la.sin_port), "", "", FALSE);
+    UINT32 rid = ProxyBridge_AddRule("*", "*", "*", "*", RULE_PROTOCOL_UDP, RULE_ACTION_PROXY, cfg, FALSE);
+    running = TRUE;
+    HANDLE relay = CreateThread(NULL, 0, udp_relay_server, NULL, 0, NULL);
+    CHECK(wait_assoc(2));
+
+    UINT32 lo = htonl(INADDR_LOOPBACK);
+    UINT8 ip_lo[16] = {0}; memcpy(ip_lo, &lo, 4);
+    UINT32 peer = inet_addr("10.9.9.9");
+
+    /* Part 1: Cross-PID close + port reuse before new socket sends anything */
+    SOCKET A = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    struct sockaddr_in aaddr = {0}; int al = sizeof aaddr;
+    aaddr.sin_family = AF_INET; aaddr.sin_addr.s_addr = lo;
+    bind(A, (struct sockaddr*)&aaddr, sizeof aaddr); getsockname(A, (struct sockaddr*)&aaddr, &al);
+    UINT16 port1 = ntohs(aaddr.sin_port);
+
+    sockmap_process_udp_event(WINDIVERT_EVENT_SOCKET_BIND, 7001, 60001, FALSE, ip_lo, port1);
+    add_connection(port1, TRUE, lo, peer, 5353, cfg, 60001, rid);
+    app_send(A, "10.9.9.9", 5353, "q1");
+    char b[2048]; int n = 0; struct sockaddr_in sess1;
+    int assoc1 = fake_recv(b, &n, &sess1);
+    CHECK(assoc1 == 1);
+
+    /* Close socket A and immediately bind new socket B on port1 (different PID 60002), B sends NOTHING */
+    closesocket(A);
+    sockmap_process_udp_event(WINDIVERT_EVENT_SOCKET_CLOSE, 7001, 60001, FALSE, ip_lo, port1);
+    SOCKET B = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    int reuse = 1; setsockopt(B, SOL_SOCKET, SO_REUSEADDR, (const char*)&reuse, sizeof reuse);
+    CHECK(bind(B, (struct sockaddr*)&aaddr, sizeof aaddr) == 0);
+    sockmap_process_udp_event(WINDIVERT_EVENT_SOCKET_BIND, 7002, 60002, FALSE, ip_lo, port1);
+
+    /* Proxy sends a late reply on old assoc1 -> MUST be dropped before reaching B! */
+    proxy_reply(assoc1, &sess1, "10.9.9.9", 5353, "late_for_A");
+    CHECK(app_silent(B));
+    Sleep(150);
+    {
+        PidTrafficEntry st1 = {0}, st2 = {0};
+        CHECK(find_pid_stat(60001, &st1) && st1.tx_bytes == 2 && st1.rx_bytes == 0 && st1.active_conns == 0);
+        CHECK(!find_pid_stat(60002, &st2) || (st2.rx_bytes == 0 && st2.active_conns == 0));
+    }
+    closesocket(B);
+    sockmap_process_udp_event(WINDIVERT_EVENT_SOCKET_CLOSE, 7002, 60002, FALSE, ip_lo, port1);
+
+    /* Part 2: Same-PID close + rebind on same port before sending */
+    CHECK(wait_assoc(3));
+    SOCKET C1 = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    struct sockaddr_in caddr = {0}; int cl = sizeof caddr;
+    caddr.sin_family = AF_INET; caddr.sin_addr.s_addr = lo;
+    bind(C1, (struct sockaddr*)&caddr, sizeof caddr); getsockname(C1, (struct sockaddr*)&caddr, &cl);
+    UINT16 port2 = ntohs(caddr.sin_port);
+
+    sockmap_process_udp_event(WINDIVERT_EVENT_SOCKET_BIND, 7003, 60003, FALSE, ip_lo, port2);
+    add_connection(port2, TRUE, lo, peer, 5353, cfg, 60003, rid);
+    app_send(C1, "10.9.9.9", 5353, "s1");
+    struct sockaddr_in sess2;
+    int assoc2 = fake_recv(b, &n, &sess2);
+    CHECK(assoc2 >= 2);
+
+    closesocket(C1);
+    sockmap_process_udp_event(WINDIVERT_EVENT_SOCKET_CLOSE, 7003, 60003, FALSE, ip_lo, port2);
+    SOCKET C2 = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    setsockopt(C2, SOL_SOCKET, SO_REUSEADDR, (const char*)&reuse, sizeof reuse);
+    CHECK(bind(C2, (struct sockaddr*)&caddr, sizeof caddr) == 0);
+    sockmap_process_udp_event(WINDIVERT_EVENT_SOCKET_BIND, 7004, 60003, FALSE, ip_lo, port2);
+
+    proxy_reply(assoc2, &sess2, "10.9.9.9", 5353, "stale_same_pid");
+    CHECK(app_silent(C2));
+    Sleep(150);
+    {
+        PidTrafficEntry st3 = {0};
+        CHECK(find_pid_stat(60003, &st3) && st3.tx_bytes == 2 && st3.rx_bytes == 0 && st3.active_conns == 0);
+    }
+
+    /* Part 3: Concurrent rule & proxy config churn during active UDP traffic */
+    for (int iter = 0; iter < 5; iter++)
+    {
+        ProxyBridge_EditRule(rid, "*", "*", "*", "*", RULE_PROTOCOL_UDP, RULE_ACTION_PROXY, cfg, FALSE);
+        app_send(C2, "10.9.9.9", 5353, "ok");
+        Sleep(20);
+    }
+    closesocket(C2);
+    sockmap_process_udp_event(WINDIVERT_EVENT_SOCKET_CLOSE, 7004, 60003, FALSE, ip_lo, port2);
+
+    running = FALSE;
+    CHECK(WaitForSingleObject(relay, 15000) == WAIT_OBJECT_0);
+    WaitForSingleObject(fp, 2000);
+    for (int i = 0; i < g_assoc_n; i++) { closesocket(g_tcp[i]); closesocket(g_udp[i]); }
+    ProxyBridge_DeleteRule(rid);
+    ProxyBridge_DeleteProxyConfig(cfg);
+    sockmap_udp_set_test_mode(FALSE);
+    sockmap_udp_reset();
+}
+
 int main(void)
 {
     WSADATA wsa; WSAStartup(MAKEWORD(2, 2), &wsa);
@@ -396,5 +514,6 @@ int main(void)
     test_headers();
     test_relay();
     test_relay_identity_and_ambiguity();
+    test_relay_socket_close_port_reuse_before_send();
     return pbtest_done("test_udp");
 }

@@ -97,12 +97,12 @@ int main(void)
       CHECK(get_connection_full_x(60001, TRUE, &xd, &xp, &cfg, &pid, &rule, 300));
       UINT8 dd6[16]; CHECK(get_connection_full_v6_x(60003, TRUE, dd6, &xp, &cfg, &pid, &rule, 77) && pid == 3333);
       UINT32 c6 = 0; DWORD p6 = 0; UINT64 fid6 = 0; UINT8 app6[16];                            /* proxy -> app on IPv6 */
-      CHECK(udp_flow_get(60003, TRUE, 0, 5000, &c6, &p6, &fid6, app6) && c6 == 6 && p6 == 3333 && fid6 > 0 && memcmp(app6, s6, 16) == 0);
+      CHECK(udp_flow_get(60003, TRUE, 0, 5000, &c6, &p6, &fid6, NULL, NULL, app6) && c6 == 6 && p6 == 3333 && fid6 > 0 && memcmp(app6, s6, 16) == 0);
       UINT8 app4[16] = {0}; UINT64 fid4 = 0;                                                   /* the relay's lookup: proxy, owner, flow_id, app address */
-      CHECK(udp_flow_get(60001, FALSE, 0, 0, &cfg, &pid, &fid4, app4) && cfg == 5 && pid == 1111 && fid4 > 0 && memcmp(app4, &lanA, 4) == 0);
+      CHECK(udp_flow_get(60001, FALSE, 0, 0, &cfg, &pid, &fid4, NULL, NULL, app4) && cfg == 5 && pid == 1111 && fid4 > 0 && memcmp(app4, &lanA, 4) == 0);
       CHECK(!udp_flow_acct(60001, FALSE, fid4 + 999, 0, 1234));                                /* mismatched flow_id must NOT pollute bytes */
-      CHECK(!udp_flow_get(60002, FALSE, 0, 0, NULL, NULL, NULL, NULL));                        /* a TCP flow on that port is not a UDP flow */
-      CHECK(!udp_flow_get(60001, TRUE, 0, 0, NULL, NULL, NULL, NULL));                         /* nor is the IPv4 flow an IPv6 one */
+      CHECK(!udp_flow_get(60002, FALSE, 0, 0, NULL, NULL, NULL, NULL, NULL, NULL));            /* a TCP flow on that port is not a UDP flow */
+      CHECK(!udp_flow_get(60001, TRUE, 0, 0, NULL, NULL, NULL, NULL, NULL, NULL));             /* nor is the IPv4 flow an IPv6 one */
       CHECK(udp_flows_snapshot(f, PB_FLOWS_MAX) == 2);
       for (int i = 0; i < 2; i++)
       {
@@ -125,6 +125,86 @@ int main(void)
       ReleaseSRWLockExclusive(&lock);
       CHECK(udp_flows_snapshot(f, 4) == 0);
       remove_connection(60010, TRUE, FALSE); }
+
+    /* 8. UDP socket lifecycle: WinDivert SOCKET events, port reuse, local IP change, IPv6, DIRECT cache, retarget */
+    {
+        sockmap_udp_reset();
+        sockmap_udp_set_test_mode(TRUE);
+        udp_direct_reset();
+        clear_pid_cache();
+
+        UINT8 ipA[16] = {0}, ipB[16] = {0};
+        memcpy(ipA, &lanA, 4);
+        memcpy(ipB, &lanB, 4);
+
+        /* 8a. BIND -> conntrack -> CLOSE invalidates conntrack, PID cache, DIRECT cache, and sockmap_udp_is_valid */
+        sockmap_process_udp_event(WINDIVERT_EVENT_SOCKET_BIND, 1001, 4001, FALSE, ipA, 61001);
+        cache_pid(lanA, 61001, 4001, TRUE);
+        add_connection(61001, TRUE, lanA, d1, 53, 1, 4001, 10);
+        UINT64 fid1 = 0, ep1 = 0; LONG sg1 = 0;
+        CHECK(udp_flow_get(61001, FALSE, 0, 0, NULL, NULL, &fid1, &ep1, &sg1, NULL) && ep1 == 1001 && fid1 > 0);
+        CHECK(udp_flow_validate(61001, FALSE, lanA, NULL, d1, NULL, 53) == TRUE);
+        CHECK(udp_flow_is_alive(61001, FALSE, fid1, 4001, ep1, ipA) == TRUE);
+
+        /* Retarget to d2: validate returns FALSE (must re-evaluate rules), but add_connection on SAME live socket preserves flow_id */
+        CHECK(udp_flow_validate(61001, FALSE, lanA, NULL, d2, NULL, 443) == FALSE);
+        add_connection(61001, TRUE, lanA, d2, 443, 1, 4001, 10);
+        UINT64 fid1_after = 0;
+        CHECK(udp_flow_get(61001, FALSE, 0, 0, NULL, NULL, &fid1_after, NULL, NULL, NULL) && fid1_after == fid1);
+
+        /* Local IP change on same port: validate evicts and returns FALSE */
+        CHECK(udp_flow_validate(61001, FALSE, lanB, NULL, d2, NULL, 443) == FALSE);
+        CHECK(!is_connection_tracked(61001, TRUE, FALSE));
+
+        /* Re-add, then CLOSE socket 1001 -> immediate eviction + PID cache cleared */
+        add_connection(61001, TRUE, lanA, d1, 53, 1, 4001, 10);
+        CHECK(get_cached_pid(lanA, 61001, TRUE) == 4001);
+        sockmap_process_udp_event(WINDIVERT_EVENT_SOCKET_CLOSE, 1001, 4001, FALSE, ipA, 61001);
+        CHECK(!is_connection_tracked(61001, TRUE, FALSE));
+        CHECK(get_cached_pid(lanA, 61001, TRUE) == 0);
+        CHECK(sockmap_udp_is_valid(61001, FALSE, ipA, 4001, 1001, sg1) == FALSE);
+
+        /* 8b. DIRECT cache invalidated by socket CLOSE/rebind, local IP change, and policy_gen bump */
+        sockmap_process_udp_event(WINDIVERT_EVENT_SOCKET_BIND, 2001, 4002, FALSE, ipA, 61002);
+        udp_direct_remember(FALSE, &lanA, &d1, 61002, 53);
+        CHECK(udp_direct_cached(FALSE, &lanA, &d1, 61002, 53) == TRUE);
+        CHECK(udp_direct_cached(FALSE, &lanB, &d1, 61002, 53) == FALSE);   /* different local IP misses */
+        /* Same port reused by new socket (ep 2002, pid 4003) -> old DIRECT cache MUST NOT hit! */
+        sockmap_process_udp_event(WINDIVERT_EVENT_SOCKET_CLOSE, 2001, 4002, FALSE, ipA, 61002);
+        sockmap_process_udp_event(WINDIVERT_EVENT_SOCKET_BIND, 2002, 4003, FALSE, ipA, 61002);
+        CHECK(udp_direct_cached(FALSE, &lanA, &d1, 61002, 53) == FALSE);
+        /* Remember for new socket, then bump_policy_gen() -> cache misses */
+        udp_direct_remember(FALSE, &lanA, &d1, 61002, 53);
+        CHECK(udp_direct_cached(FALSE, &lanA, &d1, 61002, 53) == TRUE);
+        bump_policy_gen();
+        CHECK(udp_direct_cached(FALSE, &lanA, &d1, 61002, 53) == FALSE);
+
+        /* 8c. Same PID closes and reopens UDP socket on same port (ep 3001 -> ep 3002): flow_id rotates */
+        sockmap_process_udp_event(WINDIVERT_EVENT_SOCKET_BIND, 3001, 4004, FALSE, ipA, 61003);
+        add_connection(61003, TRUE, lanA, d1, 53, 1, 4004, 10);
+        UINT64 fid_old = 0; LONG sg_old = 0;
+        CHECK(udp_flow_get(61003, FALSE, 0, 0, NULL, NULL, &fid_old, NULL, &sg_old, NULL));
+        sockmap_process_udp_event(WINDIVERT_EVENT_SOCKET_CLOSE, 3001, 4004, FALSE, ipA, 61003);
+        sockmap_process_udp_event(WINDIVERT_EVENT_SOCKET_BIND, 3002, 4004, FALSE, ipA, 61003);
+        CHECK(!udp_flow_is_alive(61003, FALSE, fid_old, 4004, 3001, ipA));
+        CHECK(!sockmap_udp_is_valid(61003, FALSE, ipA, 4004, 3001, sg_old));
+
+        /* 8d. IPv6 socket lifecycle isolation */
+        UINT8 s6b[16] = {0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2};
+        sockmap_process_udp_event(WINDIVERT_EVENT_SOCKET_BIND, 4001, 4005, TRUE, s6, 61004);
+        add_connection_v6(61004, TRUE, s6, dst6, 443, 1, 4005, 11);
+        CHECK(udp_flow_validate(61004, TRUE, 0, s6, 0, dst6, 443) == TRUE);
+        CHECK(udp_flow_validate(61004, TRUE, 0, s6b, 0, dst6, 443) == FALSE);   /* local IPv6 changed */
+        add_connection_v6(61004, TRUE, s6, dst6, 443, 1, 4005, 11);
+        udp_direct_remember(TRUE, s6, dst6, 61004, 443);
+        CHECK(udp_direct_cached(TRUE, s6, dst6, 61004, 443) == TRUE);
+        sockmap_process_udp_event(WINDIVERT_EVENT_SOCKET_CLOSE, 4001, 4005, TRUE, s6, 61004);
+        CHECK(!is_connection_tracked(61004, TRUE, TRUE));
+        CHECK(udp_direct_cached(TRUE, s6, dst6, 61004, 443) == FALSE);
+
+        sockmap_udp_set_test_mode(FALSE);
+        sockmap_udp_reset();
+    }
 
     return pbtest_done("test_conntrack");
 }

@@ -34,6 +34,7 @@ volatile BOOL g_has_active_rules = FALSE;
 // Set when at least one enabled rule carries a domain filter. Gates the DNS-cache
 // lookup in match_rule so setups without domain rules pay zero extra cost.
 volatile BOOL g_has_domain_rules = FALSE;
+volatile LONG g_policy_gen = 1;
 volatile BOOL g_proxy_enabled = TRUE;
 SOCKET udp_relay_socket = INVALID_SOCKET;
 SOCKET udp_relay_socket6 = INVALID_SOCKET;
@@ -221,7 +222,13 @@ DWORD WINAPI packet_processor(LPVOID arg)
                         goto ipv6u_send;
                     }
 
-                    if (udp_flow_validate(sp, TRUE, 0, (const UINT8*)ipv6_header->DstAddr, dp))
+                    if (udp_own_port(sp) || (addr.Loopback && udp_own_port(dp)))
+                    {
+                        WinDivertSend(windivert_handle, packet, packet_len, NULL, &addr);
+                        continue;
+                    }
+
+                    if (udp_flow_validate(sp, TRUE, 0, (const UINT8*)ipv6_header->SrcAddr, 0, (const UINT8*)ipv6_header->DstAddr, dp))
                     {
                         if (!udp_hdr_insert(packet, &packet_len, NULL, ipv6_header, udp_header)) continue;
                         udp_header->DstPort = htons(g_local_udp_relay_port);
@@ -250,7 +257,7 @@ DWORD WINAPI packet_processor(LPVOID arg)
                         continue;
                     }
 
-                    if (udp_direct_cached(TRUE, ipv6_header->DstAddr, sp, dp))
+                    if (udp_direct_cached(TRUE, ipv6_header->SrcAddr, ipv6_header->DstAddr, sp, dp))
                     {
                         WinDivertSend(windivert_handle, packet, packet_len, NULL, &addr);
                         continue;
@@ -261,7 +268,7 @@ DWORD WINAPI packet_processor(LPVOID arg)
                     UINT32 pcid6u = 0;
                     action6u = check_process_rule_v6((const UINT8*)ipv6_header->SrcAddr, sp, (const UINT8*)ipv6_header->DstAddr, dp, TRUE, &pid6u, &pcid6u);
                     if (action6u == RULE_ACTION_DIRECT && pid6u > 0)
-                        udp_direct_remember(TRUE, ipv6_header->DstAddr, sp, dp);
+                        udp_direct_remember(TRUE, ipv6_header->SrcAddr, ipv6_header->DstAddr, sp, dp);
 
                     if (action6u == RULE_ACTION_PROXY && !g_tl_rule_localhost)
                     {
@@ -342,7 +349,7 @@ DWORD WINAPI packet_processor(LPVOID arg)
                 }
                 else
                 {
-                    if (udp_header->DstPort != htons(LOCAL_UDP_RELAY_PORT))
+                    if (udp_header->DstPort != htons(g_local_udp_relay_port))
                     {
                         // Snoop IPv6 DNS responses (AAAA records) for the domain cache.
                         if (ntohs(udp_header->SrcPort) == 53)
@@ -588,7 +595,7 @@ DWORD WINAPI packet_processor(LPVOID arg)
                     WinDivertSend(windivert_handle, packet, packet_len, NULL, &addr);
                     continue;
                 }
-                else if (udp_flow_validate(ntohs(udp_header->SrcPort), FALSE, ip_header->DstAddr, NULL, ntohs(udp_header->DstPort)))
+                else if (udp_flow_validate(ntohs(udp_header->SrcPort), FALSE, ip_header->SrcAddr, NULL, ip_header->DstAddr, NULL, ntohs(udp_header->DstPort)))
                 {
                     if (!udp_hdr_insert(packet, &packet_len, ip_header, NULL, udp_header)) continue;
                     udp_header->DstPort = htons(g_local_udp_relay_port);
@@ -623,7 +630,7 @@ DWORD WINAPI packet_processor(LPVOID arg)
                     }
 
                     // Known DIRECT flow (decided within the last few seconds): skip the lookup.
-                    if (udp_direct_cached(FALSE, &dest_ip, src_port, dest_port))
+                    if (udp_direct_cached(FALSE, &src_ip, &dest_ip, src_port, dest_port))
                     {
                         WinDivertSend(windivert_handle, packet, packet_len, NULL, &addr);
                         continue;
@@ -635,7 +642,7 @@ DWORD WINAPI packet_processor(LPVOID arg)
 
                     action = check_process_rule(src_ip, src_port, dest_ip, dest_port, TRUE, &pid, &proxy_config_id);
                     if (action == RULE_ACTION_DIRECT && pid > 0)
-                        udp_direct_remember(FALSE, &dest_ip, src_port, dest_port);
+                        udp_direct_remember(FALSE, &src_ip, &dest_ip, src_port, dest_port);
 
                     // override PROXY to DIRECT when the matched rule does not allow localhost and the destination is localhost
                     BYTE dest_first_octet = (dest_ip >> 0) & 0xFF;
@@ -739,7 +746,7 @@ DWORD WINAPI packet_processor(LPVOID arg)
             }
             else
             {
-                if (udp_header->DstPort != htons(LOCAL_UDP_RELAY_PORT))
+                if (udp_header->DstPort != htons(g_local_udp_relay_port))
                 {
                     // Snoop DNS responses to build the IP→hostname cache used by
                     // socks5_connect_domain() so that SOCKS5 proxies receive the
@@ -1086,8 +1093,11 @@ PROXYBRIDGE_API void ProxyBridge_SetEnabled(BOOL enable)
     BOOL was = g_proxy_enabled;
     g_proxy_enabled = enable ? TRUE : FALSE;
     if (was != g_proxy_enabled)
+    {
+        bump_policy_gen();
         log_message(enable ? "ProxyBridge enabled: rules apply to new connections"
                            : "ProxyBridge paused: new connections go direct (connections already proxied continue)");
+    }
 }
 
 PROXYBRIDGE_API void ProxyBridge_SetLogCallback(LogCallback callback)
@@ -1190,9 +1200,21 @@ static void engine_set_state(PB_ENGINE_STATE next)
         log_message("[LIFECYCLE] Engine state: %s -> %s", engine_state_name(prev), engine_state_name(next));
 }
 
+void bump_policy_gen(void)
+{
+    LONG g = InterlockedIncrement(&g_policy_gen);
+    if (g == 0) InterlockedIncrement(&g_policy_gen);
+    udp_relay_wake();
+}
+
 PB_ENGINE_STATE pb_engine_get_state(void)
 {
     return (PB_ENGINE_STATE)InterlockedCompareExchange(&g_engine_state, 0, 0);
+}
+
+PROXYBRIDGE_API int ProxyBridge_GetEngineState(void)
+{
+    return (int)pb_engine_get_state();
 }
 
 void pb_lifecycle_test_set_running(HANDLE pkt0, HANDLE prx, HANDLE cln, HANDLE udp, HANDLE fw)
